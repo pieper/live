@@ -2844,7 +2844,7 @@ function mountAdaptiveLoop(opts) {
   };
 }
 function mountAdaptive3d(opts) {
-  const budget = new BudgetController({ targetMs: opts.targetMs ?? 16 });
+  const budget = new BudgetController({ targetMs: opts.targetMs ?? 16, startPx: opts.startPx });
   const DBG = typeof location !== "undefined" && new URLSearchParams(location.search).has("perf");
   let dbgN = 0, dbgMoving = 0, dbgSettled = 0, dbgLast = 0;
   const dbgTick = (kind, ms, s, k = 1) => {

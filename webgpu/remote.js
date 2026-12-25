@@ -2068,7 +2068,7 @@ function mountAdaptiveLoop(opts) {
   };
 }
 function mountAdaptive3d(opts) {
-  const budget = new BudgetController({ targetMs: opts.targetMs ?? 16 });
+  const budget = new BudgetController({ targetMs: opts.targetMs ?? 16, startPx: opts.startPx });
   const DBG = typeof location !== "undefined" && new URLSearchParams(location.search).has("perf");
   let dbgN = 0, dbgMoving = 0, dbgSettled = 0, dbgLast = 0;
   const dbgTick = (kind, ms, s, k = 1) => {
@@ -2893,6 +2893,10 @@ function makeXformWidget(target, _sizeMm, initial) {
   };
 }
 
+// render/bake.ts
+var BLUR_W_OFFSET = 32;
+var BLUR_U_SIZE = BLUR_W_OFFSET + 64;
+
 // render/label-surface-bake.ts
 var LABEL_SURFACE_BLOCK = 4;
 var U_STRUCT = (
@@ -3690,16 +3694,108 @@ function installChrome(opts) {
   const segHost = document.createElement("div");
   pop.appendChild(segHost);
   const segRows = [];
+  let segPreviewHook;
+  const SEG_FILTER_MIN = 7;
+  const segFilterBar = document.createElement("div");
+  segFilterBar.style.cssText = "margin-top:6px;border-top:1px solid rgba(255,255,255,.12);padding-top:7px;";
+  segFilterBar.hidden = true;
+  const segFilter = document.createElement("input");
+  segFilter.type = "search";
+  segFilter.placeholder = "Filter segments (a, b = either)";
+  segFilter.spellcheck = false;
+  segFilter.autocomplete = "off";
+  segFilter.style.cssText = "box-sizing:border-box;width:100%;padding:5px 8px;border-radius:7px;outline:none;font:500 12.5px -apple-system,system-ui,sans-serif;color:#eaf0ff;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.20);";
+  segFilter.onfocus = () => {
+    segFilter.style.borderColor = "#54c6f0";
+  };
+  segFilter.onblur = () => {
+    segFilter.style.borderColor = "rgba(255,255,255,.20)";
+  };
+  const segFilterInfo = document.createElement("div");
+  segFilterInfo.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:5px;font:500 11px -apple-system,system-ui,sans-serif;color:rgba(234,240,255,.65);";
+  const segCount = document.createElement("span");
+  const segActions = document.createElement("span");
+  segActions.style.cssText = "display:flex;gap:6px;";
+  const actionBtn = (text, title, run) => {
+    const b = document.createElement("span");
+    b.textContent = text;
+    b.title = title;
+    b.style.cssText = "cursor:pointer;border-radius:6px;padding:2px 7px;white-space:nowrap;color:#9fe9ff;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.16);";
+    b.onpointerdown = (e) => e.stopPropagation();
+    b.onclick = (e) => {
+      e.stopPropagation();
+      run();
+    };
+    return b;
+  };
+  const segFilterTerms = () => segFilter.value.toLowerCase().split(/[,|]/).map((t) => t.trim()).filter(Boolean);
+  const segMatches = (name, terms) => !terms.length || terms.some((t) => name.toLowerCase().includes(t));
+  const setSegOpacities = (entries) => {
+    const S = opts.segments;
+    if (!S || !entries.length || S.enabled && !S.enabled()) return;
+    if (S.setMany) S.setMany(entries);
+    else for (const [n, o] of entries) S.set(n, o);
+    opts.onChange?.();
+    paintSegments();
+  };
+  const showOnly = actionBtn("Show only", "Show only the matching segments; hide the rest", () => {
+    const S = opts.segments;
+    const terms = segFilterTerms();
+    setSegOpacities(segRows.map((r) => [r.num, segMatches(r.name, terms) ? S.get(r.num) > 0 ? S.get(r.num) : 1 : 0]));
+  });
+  const hideThese = actionBtn("Hide", "Hide the matching segments", () => {
+    const terms = segFilterTerms();
+    setSegOpacities(segRows.filter((r) => segMatches(r.name, terms)).map((r) => [r.num, 0]));
+  });
+  const showAll = actionBtn("Show all", "Show every segment at full opacity", () => {
+    setSegOpacities(segRows.map((r) => [r.num, 1]));
+  });
+  segActions.append(showOnly, hideThese, showAll);
+  segFilterInfo.append(segCount, segActions);
+  segFilterBar.append(segFilter, segFilterInfo);
+  segHost.appendChild(segFilterBar);
+  const segListHost = document.createElement("div");
+  segHost.appendChild(segListHost);
+  function applySegFilter() {
+    const terms = segFilterTerms();
+    let shown = 0;
+    for (const r of segRows) {
+      const m = segMatches(r.name, terms);
+      r.row.style.display = m ? "flex" : "none";
+      if (m) shown++;
+    }
+    segCount.textContent = terms.length ? `${shown} of ${segRows.length}` : `${segRows.length} segments`;
+    showOnly.hidden = hideThese.hidden = !terms.length || !shown;
+  }
+  segFilter.oninput = applySegFilter;
+  segFilter.onkeydown = (e) => {
+    e.stopPropagation();
+    if (e.key === "Escape") {
+      e.preventDefault();
+      if (segFilter.value) {
+        segFilter.value = "";
+        applySegFilter();
+      } else segFilter.blur();
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      showOnly.click();
+    }
+  };
+  segFilter.onpointerdown = (e) => e.stopPropagation();
   function buildSegments() {
     const S = opts.segments;
     segRows.length = 0;
-    segHost.innerHTML = "";
+    segListHost.innerHTML = "";
+    segFilterBar.hidden = true;
     if (!S) return;
     const list = S.list();
     const noteText = S.note?.();
     if (!list.length && !noteText) return;
+    const filtering = list.length >= SEG_FILTER_MIN;
+    segFilterBar.hidden = !filtering;
+    if (!filtering && segFilter.value) segFilter.value = "";
     const wrap = document.createElement("div");
-    wrap.style.cssText = "margin-top:6px;border-top:1px solid rgba(255,255,255,.12);padding-top:6px;" + (list.length > 6 ? "max-height:210px;overflow-y:auto;" : "");
+    wrap.style.cssText = (filtering ? "margin-top:4px;" : "margin-top:6px;border-top:1px solid rgba(255,255,255,.12);") + "padding-top:6px;" + (filtering ? "max-height:210px;overflow-y:auto;" : "");
     for (const s of list) {
       const row = document.createElement("div");
       row.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:12px;padding:4px 2px;";
@@ -3720,15 +3816,63 @@ function installChrome(opts) {
         if (!(S.enabled && !S.enabled())) S.set(s.num, o);
       }, s.color, () => opts.onChange?.());
       wrap.appendChild(row);
-      segRows.push({ num: s.num, name: s.name, box, color: s.color, paint });
+      row.addEventListener("mouseenter", () => segPreviewHook?.(s.num, s.name));
+      segRows.push({ num: s.num, name: s.name, box, color: s.color, paint, row });
     }
+    let preview, previewName;
+    const previewCv = [];
+    if (S.thumbs) {
+      preview = document.createElement("div");
+      preview.style.cssText = "display:none;margin-top:6px;padding-top:6px;border-top:1px solid rgba(255,255,255,.12);";
+      const row = document.createElement("div");
+      row.style.cssText = "display:flex;align-items:center;gap:10px;";
+      for (const label of ["AP", "LAT"]) {
+        const wrap2 = document.createElement("div");
+        wrap2.style.cssText = "display:flex;flex-direction:column;align-items:center;gap:2px;";
+        const cvs = document.createElement("canvas");
+        cvs.width = cvs.height = 64;
+        cvs.style.cssText = "width:58px;height:58px;border-radius:6px;background:rgba(255,255,255,.05);box-shadow:inset 0 0 0 1px rgba(255,255,255,.10);";
+        const cap = document.createElement("span");
+        cap.textContent = label;
+        cap.style.cssText = "font:600 9px -apple-system,system-ui,sans-serif;color:rgba(234,246,255,.45);letter-spacing:.06em;";
+        wrap2.appendChild(cvs);
+        wrap2.appendChild(cap);
+        row.appendChild(wrap2);
+        previewCv.push(cvs);
+      }
+      previewName = document.createElement("div");
+      previewName.style.cssText = "flex:1 1 auto;min-width:0;font:600 12px -apple-system,system-ui,sans-serif;color:#eaf6ff;overflow:hidden;text-overflow:ellipsis;";
+      row.appendChild(previewName);
+      preview.appendChild(row);
+    }
+    const showPreview = (num, name) => {
+      if (!preview || !S.thumbs) return;
+      const t = num == null ? null : S.thumbs(num);
+      if (!t) {
+        preview.style.display = "none";
+        return;
+      }
+      preview.style.display = "block";
+      if (previewName) previewName.textContent = name ?? "";
+      for (const [i, buf] of [t.ap, t.lat].entries()) {
+        const g = previewCv[i].getContext("2d");
+        if (!g) continue;
+        previewCv[i].width = previewCv[i].height = t.size;
+        g.clearRect(0, 0, t.size, t.size);
+        g.putImageData(new ImageData(buf.slice(), t.size, t.size), 0, 0);
+      }
+    };
+    segPreviewHook = showPreview;
     if (noteText) {
       const n = document.createElement("div");
       n.textContent = noteText;
       n.style.cssText = "margin-top:6px;padding:5px 7px;border-radius:6px;background:rgba(255,196,84,.12);color:#ffc454;font:500 11.5px -apple-system,system-ui,sans-serif;line-height:1.35;";
       wrap.appendChild(n);
     }
-    segHost.appendChild(wrap);
+    wrap.addEventListener("mouseleave", () => segPreviewHook?.(null));
+    segListHost.appendChild(wrap);
+    if (preview) segListHost.appendChild(preview);
+    applySegFilter();
     paintSegments();
   }
   function paintSegments() {
@@ -3793,6 +3937,7 @@ function installChrome(opts) {
     pop.style.transform = "translateY(0)";
   };
   const hide = () => {
+    if (document.activeElement === segFilter) segFilter.blur();
     pop.style.opacity = "0";
     pop.style.pointerEvents = "none";
     pop.style.transform = "translateY(-6px)";
@@ -3808,15 +3953,16 @@ function installChrome(opts) {
     pinned = !pinned;
     pinned ? show() : hide();
   };
+  const typing = () => document.activeElement === segFilter;
   logo.onmouseleave = () => {
     logo.style.transform = "scale(1)";
     if (!pinned && !startOpen) setTimeout(() => {
-      if (!pop.matches(":hover") && !pinned) hide();
+      if (!pop.matches(":hover") && !pinned && !typing()) hide();
     }, 120);
   };
   pop.onmouseleave = () => {
     startOpen = false;
-    if (!pinned) hide();
+    if (!pinned && !typing()) hide();
   };
   const onDocDown = (e) => {
     const t = e.target;

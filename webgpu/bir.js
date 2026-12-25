@@ -554,7 +554,7 @@ var SliceRenderer = class {
     if (!bg && !fg) {
       this.lutTex = void 0;
       this.u[35] = 0;
-      this.u[58] = 0;
+      this.u[74] = 0;
       if (this.scalarTex) this.rebind();
       return;
     }
@@ -3096,18 +3096,19 @@ fn sample_field_seg${s}(wp : vec3<f32>, rd : vec3<f32>) -> vec4<f32> {
 var INIT_WGSL = (
   /* wgsl */
   `
-struct U { dims : vec4<u32> };
+struct U { dims : vec4<u32>, lo : vec4<u32> };   // lo = dispatch origin, so a paint stroke re-bakes only the box it touched
 @group(0) @binding(0) var t_label : texture_3d<u32>;
 @group(0) @binding(1) var t_out : texture_storage_3d<rgba16float, write>;
 @group(0) @binding(2) var<uniform> u_pal : array<vec4<f32>, 256>;
 @group(0) @binding(3) var<uniform> u : U;
 @compute @workgroup_size(4, 4, 4)
 fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
-  if (any(gid >= u.dims.xyz)) { return; }
-  let label = textureLoad(t_label, vec3<i32>(gid), 0).r;
+  let g = gid + u.lo.xyz;
+  if (any(g >= u.dims.xyz)) { return; }
+  let label = textureLoad(t_label, vec3<i32>(g), 0).r;
   let pal = u_pal[label & 255u];
   let present = select(0.0, 1.0, label != 0u);
-  textureStore(t_out, vec3<i32>(gid), vec4<f32>(pal.rgb, present * pal.a));
+  textureStore(t_out, vec3<i32>(g), vec4<f32>(pal.rgb, present * pal.a));
 }`
 );
 var BLUR_WGSL = (
@@ -3137,6 +3138,8 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
   textureStore(t_out, c, vec4<f32>(center.rgb, asum));
 }`
 );
+var BLUR_W_OFFSET = 32;
+var BLUR_U_SIZE = BLUR_W_OFFSET + 64;
 function gaussHalfKernel(sigma) {
   const radius = Math.max(1, Math.min(15, Math.ceil(3 * sigma)));
   const raw = new Float32Array(radius + 1);
@@ -3160,8 +3163,8 @@ function bakeColorizeRGBA(dev, labelmap, dims, palette, sigmaVoxels = 1.5) {
   const palData = new Float32Array(256 * 4);
   palData.set(palette.subarray(0, Math.min(palette.length, 256 * 4)));
   dev.queue.writeBuffer(palBuf, 0, palData);
-  const dimsBuf = dev.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-  dev.queue.writeBuffer(dimsBuf, 0, new Uint32Array([dx, dy, dz, 0]));
+  const dimsBuf = dev.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  dev.queue.writeBuffer(dimsBuf, 0, new Uint32Array([dx, dy, dz, 0, 0, 0, 0, 0]));
   const gx = Math.ceil(dx / 4), gy = Math.ceil(dy / 4), gz = Math.ceil(dz / 4);
   const initPipe = dev.createComputePipeline({ layout: "auto", compute: { module: dev.createShaderModule({ code: INIT_WGSL }), entryPoint: "main" } });
   const initBind = dev.createBindGroup({ layout: initPipe.getBindGroupLayout(0), entries: [
@@ -3188,9 +3191,9 @@ function bakeColorizeRGBA(dev, labelmap, dims, palette, sigmaVoxels = 1.5) {
   const blurPipe = dev.createComputePipeline({ layout: "auto", compute: { module: dev.createShaderModule({ code: BLUR_WGSL }), entryPoint: "main" } });
   const passes = [[texA, texB, 0], [texB, texA, 1], [texA, texB, 2]];
   for (const [src, dst, axis] of passes) {
-    const ub = dev.createBuffer({ size: 16 + 16 + 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    const ub = dev.createBuffer({ size: BLUR_U_SIZE, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     dev.queue.writeBuffer(ub, 0, new Uint32Array([dx, dy, dz, 0, axis, radius, 0, 0]));
-    dev.queue.writeBuffer(ub, 32, w);
+    dev.queue.writeBuffer(ub, BLUR_W_OFFSET, w);
     const b = dev.createBindGroup({ layout: blurPipe.getBindGroupLayout(0), entries: [
       { binding: 0, resource: src.createView() },
       { binding: 1, resource: dst.createView() },
@@ -3226,8 +3229,8 @@ var ColorizeBaker = class {
       this.ownsLabel = true;
     }
     this.palBuf = dev.createBuffer({ size: 256 * 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-    this.dimsBuf = dev.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-    dev.queue.writeBuffer(this.dimsBuf, 0, new Uint32Array([dx, dy, dz, 0]));
+    this.dimsBuf = dev.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    dev.queue.writeBuffer(this.dimsBuf, 0, new Uint32Array([dx, dy, dz, 0, 0, 0, 0, 0]));
     this.initPipe = dev.createComputePipeline({ layout: "auto", compute: { module: dev.createShaderModule({ code: INIT_WGSL }), entryPoint: "main" } });
     this.blurPipe = dev.createComputePipeline({ layout: "auto", compute: { module: dev.createShaderModule({ code: BLUR_WGSL }), entryPoint: "main" } });
     this.g = [Math.ceil(dx / 4), Math.ceil(dy / 4), Math.ceil(dz / 4)];
@@ -3250,20 +3253,67 @@ var ColorizeBaker = class {
     const [dx, dy] = this.dims;
     this.dev.queue.writeTexture({ texture: this.labelTex }, labelmap, { bytesPerRow: dx, rowsPerImage: dy }, this.dims);
   }
+  /** Re-upload only the voxel box `lo..hi` (inclusive) of an edited labelmap. A brush stamp touches a
+   *  few thousand voxels; re-uploading the whole labelmap for them is what made live paint wait for
+   *  the mouse button. Rows of a sub-box are not contiguous in the source, so they are repacked into
+   *  a tight staging buffer first - still orders of magnitude less traffic than the full volume. */
+  updateRegion(labelmap, lo, hi) {
+    if (!this.ownsLabel) throw new Error("ColorizeBaker.updateRegion: label texture is external");
+    const [dx, dy, dz] = this.dims;
+    const x0 = Math.max(0, lo[0] | 0), y0 = Math.max(0, lo[1] | 0), z0 = Math.max(0, lo[2] | 0);
+    const x1 = Math.min(dx - 1, hi[0] | 0), y1 = Math.min(dy - 1, hi[1] | 0), z1 = Math.min(dz - 1, hi[2] | 0);
+    if (x1 < x0 || y1 < y0 || z1 < z0) return;
+    const w = x1 - x0 + 1, h = y1 - y0 + 1, d = z1 - z0 + 1;
+    if (w === dx && h === dy && d === dz) {
+      this.updateLabelmap(labelmap);
+      return;
+    }
+    const box = new Uint8Array(w * h * d);
+    for (let k = 0; k < d; k++) {
+      const srcZ = (z0 + k) * dx * dy, dstZ = k * w * h;
+      for (let j = 0; j < h; j++) {
+        const src = srcZ + (y0 + j) * dx + x0;
+        box.set(labelmap.subarray(src, src + w), dstZ + j * w);
+      }
+    }
+    this.dev.queue.writeTexture({ texture: this.labelTex, origin: [x0, y0, z0] }, box, { bytesPerRow: w, rowsPerImage: h }, [w, h, d]);
+  }
   /** Allocate an output texture sized/typed for this baker's labelmap (caller owns it). */
   output() {
     return this.dev.createTexture({ size: this.dims, dimension: "3d", format: "rgba16float", usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING });
   }
   /** (Re)colorize into `out` with `palette` (256*4 f32: rgb + presence*opacity) and Gaussian
-   *  `sigmaVoxels` (0 = crisp, for the 2D slice overlay). In place — reuses everything resident. */
-  bakeInto(out, palette, sigmaVoxels = 1.5) {
-    const dev = this.dev, [gx, gy, gz] = this.g, [dx, dy, dz] = this.dims;
+   *  `sigmaVoxels` (0 = crisp, for the 2D slice overlay). In place — reuses everything resident.
+   *
+   *  `region` rewrites only that voxel box of `out`, leaving the rest as it stands — the live paint
+   *  path, where a brush stamp must not cost a pass over the whole volume. It applies to the CRISP
+   *  bake only, and is ignored when smoothing, because the separable blur ping-pongs THROUGH `out`:
+   *  the X pass would leave X-only-blurred alpha in the halo ring that the final Z pass does not
+   *  cover, and no choice of boxes avoids it with two textures (the box would have to grow by the
+   *  kernel radius in z and shrink by it in y at the same time). A region-accurate smooth bake needs
+   *  a third scratch volume, which is not worth 8 bytes per voxel here. */
+  bakeInto(out, palette, sigmaVoxels = 1.5, region) {
+    const dev = this.dev, [dx, dy, dz] = this.dims;
     const palData = new Float32Array(256 * 4);
     palData.set(palette.subarray(0, Math.min(palette.length, 256 * 4)));
     dev.queue.writeBuffer(this.palBuf, 0, palData);
     const enc = dev.createCommandEncoder();
     const smooth = sigmaVoxels > 0;
     if (smooth && !this.scratch) this.scratch = this.output();
+    const lo = [0, 0, 0];
+    let g = this.g;
+    if (region && !smooth) {
+      const dims = [dx, dy, dz];
+      const gg = [1, 1, 1];
+      for (let a = 0; a < 3; a++) {
+        const l = Math.max(0, Math.floor(region.lo[a])), h = Math.min(dims[a] - 1, Math.ceil(region.hi[a]));
+        if (h < l) return;
+        lo[a] = l;
+        gg[a] = Math.ceil((h - l + 1) / 4);
+      }
+      g = gg;
+    }
+    dev.queue.writeBuffer(this.dimsBuf, 0, new Uint32Array([dx, dy, dz, 0, lo[0], lo[1], lo[2], 0]));
     const initDst = smooth ? this.scratch : out;
     const initBind = dev.createBindGroup({ layout: this.initPipe.getBindGroupLayout(0), entries: [
       { binding: 0, resource: this.labelTex.createView() },
@@ -3275,7 +3325,7 @@ var ColorizeBaker = class {
       const p = enc.beginComputePass();
       p.setPipeline(this.initPipe);
       p.setBindGroup(0, initBind);
-      p.dispatchWorkgroups(gx, gy, gz);
+      p.dispatchWorkgroups(...g);
       p.end();
     }
     if (smooth) {
@@ -3283,9 +3333,9 @@ var ColorizeBaker = class {
       const { radius, w } = gaussHalfKernel(sigmaVoxels);
       const passes = [[s, out, 0], [out, s, 1], [s, out, 2]];
       for (const [src, dst, axis] of passes) {
-        const ub = dev.createBuffer({ size: 16 + 16 + 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+        const ub = dev.createBuffer({ size: BLUR_U_SIZE, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
         dev.queue.writeBuffer(ub, 0, new Uint32Array([dx, dy, dz, 0, axis, radius, 0, 0]));
-        dev.queue.writeBuffer(ub, 32, w);
+        dev.queue.writeBuffer(ub, BLUR_W_OFFSET, w);
         const b = dev.createBindGroup({ layout: this.blurPipe.getBindGroupLayout(0), entries: [
           { binding: 0, resource: src.createView() },
           { binding: 1, resource: dst.createView() },
@@ -3294,7 +3344,7 @@ var ColorizeBaker = class {
         const p = enc.beginComputePass();
         p.setPipeline(this.blurPipe);
         p.setBindGroup(0, b);
-        p.dispatchWorkgroups(gx, gy, gz);
+        p.dispatchWorkgroups(...this.g);
         p.end();
       }
     }
@@ -6168,6 +6218,14 @@ function modalityLUT(modality, maxAlpha = 0.42) {
   }
   return lut;
 }
+function hueColor(i) {
+  const h = i * 0.618033988749895 % 1, s = 0.62, v = 0.95;
+  const k = (n) => {
+    const x = (n + h * 6) % 6;
+    return v - v * s * Math.max(0, Math.min(1, Math.min(x, 4 - x)));
+  };
+  return [k(5), k(3), k(1)];
+}
 function buildSegrouletteScene(gpu, format, ct, seg, opts = {}) {
   const dev = gpu.device;
   const dims = ct.dims;
@@ -6201,31 +6259,246 @@ function buildSegrouletteScene(gpu, format, ct, seg, opts = {}) {
     }
     return out;
   };
+  const THUMB = 64;
+  const thumbs = /* @__PURE__ */ new Map();
+  let thumbsBuilt = false;
+  const buildThumbs = () => {
+    if (thumbsBuilt || !seg) return;
+    thumbsBuilt = true;
+    const stack = layersOf(seg);
+    const M = ct.ijkToRAS;
+    const SS = 4, HR = THUMB * SS;
+    const stride = Math.max(1, Math.round(Math.cbrt(dims[0] * dims[1] * dims[2] / 2e7)));
+    const at = (i, j, k) => {
+      const idx = (k * dims[1] + j) * dims[0] + i;
+      for (let l = stack.length - 1; l >= 0; l--) if (stack[l][idx]) return stack[l][idx];
+      return 0;
+    };
+    const bb = /* @__PURE__ */ new Map();
+    for (let k = 0; k < dims[2]; k += stride) for (let j = 0; j < dims[1]; j += stride) for (let i = 0; i < dims[0]; i += stride) {
+      const v = at(i, j, k);
+      if (!v) continue;
+      const R = M[0] * i + M[1] * j + M[2] * k + M[3];
+      const A = M[4] * i + M[5] * j + M[6] * k + M[7];
+      const S = M[8] * i + M[9] * j + M[10] * k + M[11];
+      let e = bb.get(v);
+      if (!e) {
+        e = { lo: [R, A, S], hi: [R, A, S] };
+        bb.set(v, e);
+        continue;
+      }
+      if (R < e.lo[0]) e.lo[0] = R;
+      if (R > e.hi[0]) e.hi[0] = R;
+      if (A < e.lo[1]) e.lo[1] = A;
+      if (A > e.hi[1]) e.hi[1] = A;
+      if (S < e.lo[2]) e.lo[2] = S;
+      if (S > e.hi[2]) e.hi[2] = S;
+    }
+    const sp0 = spacingFromIjkToRAS(ct.ijkToRAS);
+    const rasSpacing = (axis) => {
+      let best = 0, mag = -1;
+      for (let c = 0; c < 3; c++) {
+        const m = Math.abs(ct.ijkToRAS[axis * 4 + c]);
+        if (m > mag) {
+          mag = m;
+          best = c;
+        }
+      }
+      return sp0[best];
+    };
+    const spR = rasSpacing(0) * stride, spA = rasSpacing(1) * stride, spS = rasSpacing(2) * stride;
+    const blockMm = Math.max(spR, spA, spS);
+    const PAD = 4 * SS;
+    const fit = (wMm, hMm) => {
+      const sc = (HR - 2 * PAD) / Math.max(blockMm, wMm, hMm);
+      return { sc, ox: PAD + (HR - 2 * PAD - wMm * sc) / 2, oy: PAD + (HR - 2 * PAD - hMm * sc) / 2 };
+    };
+    const frames = /* @__PURE__ */ new Map();
+    const NO = -Infinity;
+    const depth = /* @__PURE__ */ new Map();
+    for (const [v, e] of bb) {
+      frames.set(v, { ap: fit(e.hi[0] - e.lo[0], e.hi[2] - e.lo[2]), lat: fit(e.hi[1] - e.lo[1], e.hi[2] - e.lo[2]) });
+      depth.set(v, { ap: new Float32Array(HR * HR).fill(NO), lat: new Float32Array(HR * HR).fill(NO) });
+    }
+    const splat = (buf, x, y, wRaw, hRaw, z) => {
+      const nw = Math.max(1, Math.min(HR, wRaw)), nh = Math.max(1, Math.min(HR, hRaw));
+      for (let dy = 0; dy < nh; dy++) {
+        const py = y + dy;
+        if (py < 0 || py >= HR) continue;
+        for (let dx = 0; dx < nw; dx++) {
+          const px = x + dx;
+          if (px < 0 || px >= HR) continue;
+          const o = py * HR + px;
+          if (z > buf[o]) buf[o] = z;
+        }
+      }
+    };
+    for (let k = 0; k < dims[2]; k += stride) for (let j = 0; j < dims[1]; j += stride) for (let i = 0; i < dims[0]; i += stride) {
+      const v = at(i, j, k);
+      if (!v) continue;
+      const f = frames.get(v), e = bb.get(v), d = depth.get(v);
+      if (!f || !e || !d) continue;
+      const R = M[0] * i + M[1] * j + M[2] * k + M[3];
+      const A = M[4] * i + M[5] * j + M[6] * k + M[7];
+      const S = M[8] * i + M[9] * j + M[10] * k + M[11];
+      splat(d.ap, Math.round(f.ap.ox + (e.hi[0] - R) * f.ap.sc), Math.round(f.ap.oy + (e.hi[2] - S) * f.ap.sc), Math.ceil(spR * f.ap.sc), Math.ceil(spS * f.ap.sc), A);
+      splat(d.lat, Math.round(f.lat.ox + (e.hi[1] - A) * f.lat.sc), Math.round(f.lat.oy + (e.hi[2] - S) * f.lat.sc), Math.ceil(spA * f.lat.sc), Math.ceil(spS * f.lat.sc), R);
+    }
+    const blurAxis = (src, r, horizontal) => {
+      if (r < 1) return src;
+      const out = new Float32Array(HR * HR);
+      for (let y = 0; y < HR; y++) for (let x = 0; x < HR; x++) {
+        const o = y * HR + x;
+        if (src[o] === NO) {
+          out[o] = NO;
+          continue;
+        }
+        let sum = 0, n = 0;
+        for (let t = -r; t <= r; t++) {
+          const px = horizontal ? x + t : x, py = horizontal ? y : y + t;
+          if (px < 0 || py < 0 || px >= HR || py >= HR) continue;
+          const z = src[py * HR + px];
+          if (z !== NO) {
+            sum += z;
+            n++;
+          }
+        }
+        out[o] = n ? sum / n : src[o];
+      }
+      return out;
+    };
+    const smooth = (src, rx, ry) => {
+      let d = src;
+      for (let pass = 0; pass < 2; pass++) {
+        d = blurAxis(d, rx, true);
+        d = blurAxis(d, ry, false);
+      }
+      return d;
+    };
+    const render = (dsrc, out, rgb, mmPerPx, rx, ry) => {
+      const d = smooth(dsrc, rx, ry);
+      const lum = rgb[0] * 0.3 + rgb[1] * 0.59 + rgb[2] * 0.11;
+      const SAT = 1.35;
+      const sr = Math.min(1, Math.max(0, lum + (rgb[0] - lum) * SAT));
+      const sg = Math.min(1, Math.max(0, lum + (rgb[1] - lum) * SAT));
+      const sb = Math.min(1, Math.max(0, lum + (rgb[2] - lum) * SAT));
+      const hi = new Float32Array(HR * HR * 4);
+      const get = (x, y) => x < 0 || y < 0 || x >= HR || y >= HR ? NO : d[y * HR + x];
+      const covered = (x, y) => get(x, y) !== NO;
+      const RIM_PX = Math.max(2, Math.round(SS * 0.75));
+      for (let y = 0; y < HR; y++) for (let x = 0; x < HR; x++) {
+        const o = y * HR + x;
+        if (d[o] === NO) continue;
+        const l = get(x - 1, y), r = get(x + 1, y), u = get(x, y - 1), dn = get(x, y + 1);
+        const dzdx = l !== NO && r !== NO ? (r - l) / 2 : r !== NO ? r - d[o] : l !== NO ? d[o] - l : 0;
+        const dzdy = u !== NO && dn !== NO ? (dn - u) / 2 : dn !== NO ? dn - d[o] : u !== NO ? d[o] - u : 0;
+        let nx = -dzdx / mmPerPx, ny = -dzdy / mmPerPx, nz = 1;
+        const inv = 1 / Math.hypot(nx, ny, nz);
+        nx *= inv;
+        ny *= inv;
+        nz *= inv;
+        const LX = -0.42, LY = -0.62, LZ = 0.66;
+        const lam = Math.max(0, nx * LX + ny * LY + nz * LZ);
+        const hx = LX, hy = LY, hz = LZ + 1, hl = 1 / Math.hypot(hx, hy, hz);
+        const spec = Math.pow(Math.max(0, (nx * hx + ny * hy + nz * hz) * hl), 26) * 0.85;
+        const fill = Math.max(0, nx * 0.55 + ny * 0.35 + nz * 0.42) * 0.22;
+        const rim = Math.pow(Math.max(0, nz), 0.5);
+        let k = (0.1 + 1.05 * Math.pow(lam, 0.78) + fill) * (0.2 + 0.8 * rim);
+        let edge = false;
+        for (let dy = -RIM_PX; dy <= RIM_PX && !edge; dy++) {
+          for (let dx = -RIM_PX; dx <= RIM_PX; dx++) {
+            if (dx * dx + dy * dy > RIM_PX * RIM_PX) continue;
+            if (!covered(x + dx, y + dy)) {
+              edge = true;
+              break;
+            }
+          }
+        }
+        if (edge) k *= 0.22;
+        const q = o * 4;
+        hi[q] = Math.min(1, sr * k + (edge ? 0 : spec));
+        hi[q + 1] = Math.min(1, sg * k + (edge ? 0 : spec));
+        hi[q + 2] = Math.min(1, sb * k + (edge ? 0 : spec));
+        hi[q + 3] = 1;
+      }
+      for (let y = 0; y < THUMB; y++) for (let x = 0; x < THUMB; x++) {
+        let r = 0, g = 0, b = 0, a = 0, n = 0;
+        for (let sy = 0; sy < SS; sy++) for (let sx = 0; sx < SS; sx++) {
+          const q = ((y * SS + sy) * HR + (x * SS + sx)) * 4;
+          a += hi[q + 3];
+          if (hi[q + 3] > 0) {
+            r += hi[q];
+            g += hi[q + 1];
+            b += hi[q + 2];
+            n++;
+          }
+        }
+        const o = (y * THUMB + x) * 4;
+        if (!n) {
+          out[o] = out[o + 1] = out[o + 2] = out[o + 3] = 0;
+          continue;
+        }
+        out[o] = Math.round(r / n * 255);
+        out[o + 1] = Math.round(g / n * 255);
+        out[o + 2] = Math.round(b / n * 255);
+        out[o + 3] = Math.round(a / (SS * SS) * 255);
+      }
+    };
+    for (const sg of segments) {
+      const d = depth.get(sg.num), f = frames.get(sg.num);
+      if (!d || !f) continue;
+      const t = { ap: new Uint8ClampedArray(THUMB * THUMB * 4), lat: new Uint8ClampedArray(THUMB * THUMB * 4) };
+      const rr = (mm, sc) => Math.max(1, Math.round(mm * sc * 0.5));
+      render(d.ap, t.ap, sg.color, 1 / f.ap.sc, rr(spR, f.ap.sc), rr(spS, f.ap.sc));
+      render(d.lat, t.lat, sg.color, 1 / f.lat.sc, rr(spA, f.lat.sc), rr(spS, f.lat.sc));
+      thumbs.set(sg.num, t);
+    }
+  };
+  const footprintCache = /* @__PURE__ */ new Map();
+  const rasToIjk = invert(transpose4(ct.ijkToRAS));
+  let stackFor = null;
+  const labelAtRas = (sg, ras) => {
+    const p = applyMat4(rasToIjk, ras);
+    const i = Math.round(p[0]), j = Math.round(p[1]), k = Math.round(p[2]);
+    if (i < 0 || j < 0 || k < 0 || i >= dims[0] || j >= dims[1] || k >= dims[2]) return 0;
+    const idx = (k * dims[1] + j) * dims[0] + i;
+    if (!stackFor || stackFor.sg !== sg) stackFor = { sg, layers: layersOf(sg) };
+    const stack = stackFor.layers;
+    for (let l = stack.length - 1; l >= 0; l--) if (stack[l][idx]) return stack[l][idx];
+    return 0;
+  };
+  const COVER_FRACTION = 0.5;
+  const GRID_FRACTION = 0.98;
   const segments = [];
   const palette = new Float32Array(256 * 4);
+  const defaultOpacity = /* @__PURE__ */ new Map();
   const enumerateSegments = (sg) => {
     segments.length = 0;
     palette.fill(0);
+    defaultOpacity.clear();
     const total = dims[0] * dims[1] * dims[2];
     const stack = layersOf(sg);
     const counts = new Uint32Array(256);
     for (const lay of stack) for (let i = 0; i < lay.length; i++) counts[lay[i]]++;
-    for (const [num, r, g, b] of sg.colors) {
-      if (num === 0 || r === 0 && g === 0 && b === 0) continue;
-      const n = num < 256 ? counts[num] : 0;
-      if (!n || n > total * 0.6) continue;
-      if (num < 256) {
-        palette[num * 4] = r;
-        palette[num * 4 + 1] = g;
-        palette[num * 4 + 2] = b;
-        palette[num * 4 + 3] = 1;
+    for (const [num2, r, g, b] of sg.colors) {
+      if (num2 === 0) continue;
+      const n = num2 < 256 ? counts[num2] : 0;
+      if (!n) continue;
+      let rgb = [r, g, b];
+      if (r === 0 && g === 0 && b === 0) rgb = hueColor(segments.length);
+      if (num2 < 256) {
+        palette[num2 * 4] = rgb[0];
+        palette[num2 * 4 + 1] = rgb[1];
+        palette[num2 * 4 + 2] = rgb[2];
+        palette[num2 * 4 + 3] = 1;
       }
-      segments.push({ num, name: sg.names[num] ?? `Segment ${num}`, color: [r, g, b], voxels: n });
+      defaultOpacity.set(num2, n > total * GRID_FRACTION ? 0 : n > total * COVER_FRACTION ? 0.35 : 1);
+      segments.push({ num: num2, name: sg.names[num2] ?? `Segment ${num2}`, color: rgb, voxels: n });
     }
   };
   if (seg) enumerateSegments(seg);
   const segOpacity = /* @__PURE__ */ new Map();
-  const opacityOf = (num) => segOpacity.get(num) ?? 1;
+  const opacityOf = (num2) => segOpacity.get(num2) ?? defaultOpacity.get(num2) ?? 1;
   const visPalette = () => {
     const p = palette.slice();
     for (const s of segments) if (s.num < 256) p[s.num * 4 + 3] = opacityOf(s.num);
@@ -6362,6 +6635,101 @@ function buildSegrouletteScene(gpu, format, ct, seg, opts = {}) {
     hasSeg,
     roi,
     segOverlap: seg?.overlap && seg.overlap.voxels > 0 ? seg.overlap : null,
+    segmentThumbnails(num2) {
+      if (!seg) return null;
+      buildThumbs();
+      const t = thumbs.get(num2);
+      return t ? { ap: t.ap, lat: t.lat, size: THUMB } : null;
+    },
+    segmentSliceFootprint(num2, orient, throughRAS) {
+      if (!seg) return null;
+      const fixed = orient === "axial" ? 2 : orient === "coronal" ? 1 : 0;
+      const a = fixed === 0 ? 1 : 0, b = fixed === 2 ? 1 : 2;
+      const key = `${num2}|${orient}|${throughRAS[fixed].toFixed(3)}`;
+      const cached = footprintCache.get(key);
+      if (cached !== void 0) return cached;
+      const sp = spacingFromIjkToRAS(ct.ijkToRAS);
+      const step = Math.max(0.3, Math.min(sp[0], sp[1], sp[2]));
+      const probe = [0, 0, 0];
+      probe[fixed] = throughRAS[fixed];
+      let n = 0, sa = 0, sb = 0;
+      let loA = Infinity, hiA = -Infinity, loB = Infinity, hiB = -Infinity;
+      for (let va = rasLo[a]; va <= rasHi[a]; va += step) {
+        probe[a] = va;
+        for (let vb = rasLo[b]; vb <= rasHi[b]; vb += step) {
+          probe[b] = vb;
+          if (labelAtRas(seg, probe) !== num2) continue;
+          n++;
+          sa += va;
+          sb += vb;
+          if (va < loA) loA = va;
+          if (va > hiA) hiA = va;
+          if (vb < loB) loB = vb;
+          if (vb > hiB) hiB = vb;
+        }
+      }
+      let out = null;
+      if (n) {
+        const c = [0, 0, 0], lo = [0, 0, 0], hi = [0, 0, 0];
+        c[fixed] = lo[fixed] = hi[fixed] = throughRAS[fixed];
+        c[a] = sa / n;
+        c[b] = sb / n;
+        lo[a] = loA;
+        hi[a] = hiA;
+        lo[b] = loB;
+        hi[b] = hiB;
+        out = { centroid: c, lo, hi };
+      }
+      if (footprintCache.size > 256) footprintCache.clear();
+      footprintCache.set(key, out);
+      return out;
+    },
+    segmentAlongRay(origin, dir) {
+      if (!seg) return null;
+      const L = Math.hypot(dir[0], dir[1], dir[2]) || 1;
+      const d = [dir[0] / L, dir[1] / L, dir[2] / L];
+      let t0 = 0, t1 = Infinity;
+      for (let a = 0; a < 3; a++) {
+        if (Math.abs(d[a]) < 1e-9) {
+          if (origin[a] < rasLo[a] || origin[a] > rasHi[a]) return null;
+          continue;
+        }
+        const ta = (rasLo[a] - origin[a]) / d[a], tb = (rasHi[a] - origin[a]) / d[a];
+        t0 = Math.max(t0, Math.min(ta, tb));
+        t1 = Math.min(t1, Math.max(ta, tb));
+      }
+      if (t1 <= t0) return null;
+      const sp = spacingFromIjkToRAS(ct.ijkToRAS);
+      const step = Math.max(0.25, Math.min(sp[0], sp[1], sp[2]) * 0.5);
+      const visible = (num2) => {
+        if (!num2) return null;
+        const sgm = segments.find((x) => x.num === num2);
+        return sgm && opacityOf(num2) > 0 ? sgm : null;
+      };
+      const march = (tol) => {
+        for (let t = t0; t <= t1; t += step) {
+          const ras = [origin[0] + d[0] * t, origin[1] + d[1] * t, origin[2] + d[2] * t];
+          const sgm = visible(labelAtRas(seg, ras));
+          if (sgm) return { num: sgm.num, name: sgm.name, color: sgm.color, ras };
+          if (tol <= 0) continue;
+          for (let a = 0; a < 6; a++) {
+            const o2 = [ras[0], ras[1], ras[2]];
+            o2[a >> 1] += a & 1 ? tol : -tol;
+            const s2 = visible(labelAtRas(seg, o2));
+            if (s2) return { num: s2.num, name: s2.name, color: s2.color, ras: o2 };
+          }
+        }
+        return null;
+      };
+      return march(0) ?? march(Math.max(sp[0], sp[1], sp[2]) * 1.5);
+    },
+    segmentAt(ras) {
+      if (!seg) return null;
+      const num2 = labelAtRas(seg, ras);
+      if (!num2) return null;
+      const s = segments.find((x) => x.num === num2);
+      return s ? { num: s.num, name: s.name, color: s.color } : null;
+    },
     writeSlice(k, slice2) {
       volumeField.updateSlab(k, slice2);
     },
@@ -6375,6 +6743,9 @@ function buildSegrouletteScene(gpu, format, ct, seg, opts = {}) {
     },
     attachSegmentation(sg) {
       seg = sg;
+      thumbs.clear();
+      thumbsBuilt = false;
+      footprintCache.clear();
       enumerateSegments(sg);
       if (!segments.length) return;
       colorTex?.destroy();
@@ -6438,29 +6809,29 @@ function buildSegrouletteScene(gpu, format, ct, seg, opts = {}) {
       scene.syncUniforms();
     },
     segSmoothing: () => segSigma,
-    setSegmentOpacity(num, opacity) {
+    setSegmentOpacity(num2, opacity) {
       const o = Math.max(0, Math.min(1, opacity));
-      if (o >= 1) segOpacity.delete(num);
-      else segOpacity.set(num, o);
+      if (o >= 1) segOpacity.delete(num2);
+      else segOpacity.set(num2, o);
       rebakeColorized();
-      segLogic?.setLabelOpacity(num, o);
+      segLogic?.setLabelOpacity(num2, o);
       segLogic?.refineNow();
     },
     setSegmentOpacities(entries) {
-      for (const [num, opacity] of entries) {
+      for (const [num2, opacity] of entries) {
         const o = Math.max(0, Math.min(1, opacity));
-        if (o >= 1) segOpacity.delete(num);
-        else segOpacity.set(num, o);
-        segLogic?.setLabelOpacity(num, o);
+        if (o >= 1) segOpacity.delete(num2);
+        else segOpacity.set(num2, o);
+        segLogic?.setLabelOpacity(num2, o);
       }
       rebakeColorized();
       segLogic?.refineNow();
     },
-    segmentOpacity: (num) => opacityOf(num),
-    setSegmentVisible(num, visible) {
-      this.setSegmentOpacity(num, visible ? 1 : 0);
+    segmentOpacity: (num2) => opacityOf(num2),
+    setSegmentVisible(num2, visible) {
+      this.setSegmentOpacity(num2, visible ? 1 : 0);
     },
-    isSegmentVisible: (num) => opacityOf(num) > 0,
+    isSegmentVisible: (num2) => opacityOf(num2) > 0,
     setRoiEnabled(on) {
       roiEnabled = on;
       rebuild();
@@ -6492,9 +6863,9 @@ function buildSegrouletteScene(gpu, format, ct, seg, opts = {}) {
 
 // render/demos/crosshair.ts
 function createCrosshair(visible = true) {
-  const listeners = /* @__PURE__ */ new Set();
+  const listeners2 = /* @__PURE__ */ new Set();
   const notify = () => {
-    for (const cb of listeners) cb();
+    for (const cb of listeners2) cb();
   };
   const st = {
     ras: null,
@@ -6508,8 +6879,8 @@ function createCrosshair(visible = true) {
       notify();
     },
     onChange(cb) {
-      listeners.add(cb);
-      return () => listeners.delete(cb);
+      listeners2.add(cb);
+      return () => listeners2.delete(cb);
     }
   };
   return st;
@@ -6583,6 +6954,12 @@ function mountCrosshair(cfg) {
   state.onChange(redraw);
   let inFlight = false, queued = null;
   const pick3d = async (u, v) => {
+    const seg = cfg.pick3d?.(u, v);
+    if (seg) {
+      state.set(seg);
+      cfg.onJump(seg);
+      return;
+    }
     inFlight = true;
     const ras = await cfg.getScene().pick(u, v);
     inFlight = false;
@@ -7817,24 +8194,24 @@ function installChrome(opts) {
         top.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:12px;";
         const lab2 = document.createElement("span");
         lab2.textContent = c.label;
-        const val = document.createElement("span");
-        val.style.cssText = "font:600 11px ui-monospace,Menlo,monospace;color:#9fe9ff;font-variant-numeric:tabular-nums;";
+        const val2 = document.createElement("span");
+        val2.style.cssText = "font:600 11px ui-monospace,Menlo,monospace;color:#9fe9ff;font-variant-numeric:tabular-nums;";
         top.appendChild(lab2);
-        top.appendChild(val);
+        top.appendChild(val2);
         const inp = document.createElement("input");
         inp.type = "range";
-        const num = (v, dflt) => v === void 0 ? dflt : typeof v === "function" ? v() : v;
+        const num2 = (v, dflt) => v === void 0 ? dflt : typeof v === "function" ? v() : v;
         const setBounds = () => {
-          inp.min = String(num(c.slider.min, 0));
-          inp.max = String(num(c.slider.max, 1));
-          inp.step = String(num(c.slider.step, 1));
+          inp.min = String(num2(c.slider.min, 0));
+          inp.max = String(num2(c.slider.max, 1));
+          inp.step = String(num2(c.slider.step, 1));
         };
         setBounds();
         inp.value = String(c.slider.get());
         inp.style.cssText = "width:100%;accent-color:#54c6f0;cursor:pointer;";
         const fmt = c.slider.format ?? ((v) => String(Math.round(v)));
         const paint = () => {
-          val.textContent = fmt(c.slider.get());
+          val2.textContent = fmt(c.slider.get());
         };
         inp.oninput = () => {
           c.slider.set(parseFloat(inp.value));
@@ -7921,16 +8298,108 @@ function installChrome(opts) {
   const segHost = document.createElement("div");
   pop.appendChild(segHost);
   const segRows = [];
+  let segPreviewHook;
+  const SEG_FILTER_MIN = 7;
+  const segFilterBar = document.createElement("div");
+  segFilterBar.style.cssText = "margin-top:6px;border-top:1px solid rgba(255,255,255,.12);padding-top:7px;";
+  segFilterBar.hidden = true;
+  const segFilter = document.createElement("input");
+  segFilter.type = "search";
+  segFilter.placeholder = "Filter segments (a, b = either)";
+  segFilter.spellcheck = false;
+  segFilter.autocomplete = "off";
+  segFilter.style.cssText = "box-sizing:border-box;width:100%;padding:5px 8px;border-radius:7px;outline:none;font:500 12.5px -apple-system,system-ui,sans-serif;color:#eaf0ff;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.20);";
+  segFilter.onfocus = () => {
+    segFilter.style.borderColor = "#54c6f0";
+  };
+  segFilter.onblur = () => {
+    segFilter.style.borderColor = "rgba(255,255,255,.20)";
+  };
+  const segFilterInfo = document.createElement("div");
+  segFilterInfo.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:5px;font:500 11px -apple-system,system-ui,sans-serif;color:rgba(234,240,255,.65);";
+  const segCount = document.createElement("span");
+  const segActions = document.createElement("span");
+  segActions.style.cssText = "display:flex;gap:6px;";
+  const actionBtn = (text, title, run) => {
+    const b = document.createElement("span");
+    b.textContent = text;
+    b.title = title;
+    b.style.cssText = "cursor:pointer;border-radius:6px;padding:2px 7px;white-space:nowrap;color:#9fe9ff;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.16);";
+    b.onpointerdown = (e) => e.stopPropagation();
+    b.onclick = (e) => {
+      e.stopPropagation();
+      run();
+    };
+    return b;
+  };
+  const segFilterTerms = () => segFilter.value.toLowerCase().split(/[,|]/).map((t) => t.trim()).filter(Boolean);
+  const segMatches = (name, terms) => !terms.length || terms.some((t) => name.toLowerCase().includes(t));
+  const setSegOpacities = (entries) => {
+    const S = opts.segments;
+    if (!S || !entries.length || S.enabled && !S.enabled()) return;
+    if (S.setMany) S.setMany(entries);
+    else for (const [n, o] of entries) S.set(n, o);
+    opts.onChange?.();
+    paintSegments();
+  };
+  const showOnly = actionBtn("Show only", "Show only the matching segments; hide the rest", () => {
+    const S = opts.segments;
+    const terms = segFilterTerms();
+    setSegOpacities(segRows.map((r) => [r.num, segMatches(r.name, terms) ? S.get(r.num) > 0 ? S.get(r.num) : 1 : 0]));
+  });
+  const hideThese = actionBtn("Hide", "Hide the matching segments", () => {
+    const terms = segFilterTerms();
+    setSegOpacities(segRows.filter((r) => segMatches(r.name, terms)).map((r) => [r.num, 0]));
+  });
+  const showAll = actionBtn("Show all", "Show every segment at full opacity", () => {
+    setSegOpacities(segRows.map((r) => [r.num, 1]));
+  });
+  segActions.append(showOnly, hideThese, showAll);
+  segFilterInfo.append(segCount, segActions);
+  segFilterBar.append(segFilter, segFilterInfo);
+  segHost.appendChild(segFilterBar);
+  const segListHost = document.createElement("div");
+  segHost.appendChild(segListHost);
+  function applySegFilter() {
+    const terms = segFilterTerms();
+    let shown = 0;
+    for (const r of segRows) {
+      const m = segMatches(r.name, terms);
+      r.row.style.display = m ? "flex" : "none";
+      if (m) shown++;
+    }
+    segCount.textContent = terms.length ? `${shown} of ${segRows.length}` : `${segRows.length} segments`;
+    showOnly.hidden = hideThese.hidden = !terms.length || !shown;
+  }
+  segFilter.oninput = applySegFilter;
+  segFilter.onkeydown = (e) => {
+    e.stopPropagation();
+    if (e.key === "Escape") {
+      e.preventDefault();
+      if (segFilter.value) {
+        segFilter.value = "";
+        applySegFilter();
+      } else segFilter.blur();
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      showOnly.click();
+    }
+  };
+  segFilter.onpointerdown = (e) => e.stopPropagation();
   function buildSegments() {
     const S = opts.segments;
     segRows.length = 0;
-    segHost.innerHTML = "";
+    segListHost.innerHTML = "";
+    segFilterBar.hidden = true;
     if (!S) return;
     const list = S.list();
     const noteText = S.note?.();
     if (!list.length && !noteText) return;
+    const filtering = list.length >= SEG_FILTER_MIN;
+    segFilterBar.hidden = !filtering;
+    if (!filtering && segFilter.value) segFilter.value = "";
     const wrap = document.createElement("div");
-    wrap.style.cssText = "margin-top:6px;border-top:1px solid rgba(255,255,255,.12);padding-top:6px;" + (list.length > 6 ? "max-height:210px;overflow-y:auto;" : "");
+    wrap.style.cssText = (filtering ? "margin-top:4px;" : "margin-top:6px;border-top:1px solid rgba(255,255,255,.12);") + "padding-top:6px;" + (filtering ? "max-height:210px;overflow-y:auto;" : "");
     for (const s of list) {
       const row = document.createElement("div");
       row.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:12px;padding:4px 2px;";
@@ -7951,15 +8420,63 @@ function installChrome(opts) {
         if (!(S.enabled && !S.enabled())) S.set(s.num, o);
       }, s.color, () => opts.onChange?.());
       wrap.appendChild(row);
-      segRows.push({ num: s.num, name: s.name, box, color: s.color, paint });
+      row.addEventListener("mouseenter", () => segPreviewHook?.(s.num, s.name));
+      segRows.push({ num: s.num, name: s.name, box, color: s.color, paint, row });
     }
+    let preview, previewName;
+    const previewCv = [];
+    if (S.thumbs) {
+      preview = document.createElement("div");
+      preview.style.cssText = "display:none;margin-top:6px;padding-top:6px;border-top:1px solid rgba(255,255,255,.12);";
+      const row = document.createElement("div");
+      row.style.cssText = "display:flex;align-items:center;gap:10px;";
+      for (const label of ["AP", "LAT"]) {
+        const wrap2 = document.createElement("div");
+        wrap2.style.cssText = "display:flex;flex-direction:column;align-items:center;gap:2px;";
+        const cvs = document.createElement("canvas");
+        cvs.width = cvs.height = 64;
+        cvs.style.cssText = "width:58px;height:58px;border-radius:6px;background:rgba(255,255,255,.05);box-shadow:inset 0 0 0 1px rgba(255,255,255,.10);";
+        const cap = document.createElement("span");
+        cap.textContent = label;
+        cap.style.cssText = "font:600 9px -apple-system,system-ui,sans-serif;color:rgba(234,246,255,.45);letter-spacing:.06em;";
+        wrap2.appendChild(cvs);
+        wrap2.appendChild(cap);
+        row.appendChild(wrap2);
+        previewCv.push(cvs);
+      }
+      previewName = document.createElement("div");
+      previewName.style.cssText = "flex:1 1 auto;min-width:0;font:600 12px -apple-system,system-ui,sans-serif;color:#eaf6ff;overflow:hidden;text-overflow:ellipsis;";
+      row.appendChild(previewName);
+      preview.appendChild(row);
+    }
+    const showPreview = (num2, name) => {
+      if (!preview || !S.thumbs) return;
+      const t = num2 == null ? null : S.thumbs(num2);
+      if (!t) {
+        preview.style.display = "none";
+        return;
+      }
+      preview.style.display = "block";
+      if (previewName) previewName.textContent = name ?? "";
+      for (const [i, buf] of [t.ap, t.lat].entries()) {
+        const g = previewCv[i].getContext("2d");
+        if (!g) continue;
+        previewCv[i].width = previewCv[i].height = t.size;
+        g.clearRect(0, 0, t.size, t.size);
+        g.putImageData(new ImageData(buf.slice(), t.size, t.size), 0, 0);
+      }
+    };
+    segPreviewHook = showPreview;
     if (noteText) {
       const n = document.createElement("div");
       n.textContent = noteText;
       n.style.cssText = "margin-top:6px;padding:5px 7px;border-radius:6px;background:rgba(255,196,84,.12);color:#ffc454;font:500 11.5px -apple-system,system-ui,sans-serif;line-height:1.35;";
       wrap.appendChild(n);
     }
-    segHost.appendChild(wrap);
+    wrap.addEventListener("mouseleave", () => segPreviewHook?.(null));
+    segListHost.appendChild(wrap);
+    if (preview) segListHost.appendChild(preview);
+    applySegFilter();
     paintSegments();
   }
   function paintSegments() {
@@ -8024,6 +8541,7 @@ function installChrome(opts) {
     pop.style.transform = "translateY(0)";
   };
   const hide = () => {
+    if (document.activeElement === segFilter) segFilter.blur();
     pop.style.opacity = "0";
     pop.style.pointerEvents = "none";
     pop.style.transform = "translateY(-6px)";
@@ -8039,15 +8557,16 @@ function installChrome(opts) {
     pinned = !pinned;
     pinned ? show() : hide();
   };
+  const typing = () => document.activeElement === segFilter;
   logo.onmouseleave = () => {
     logo.style.transform = "scale(1)";
     if (!pinned && !startOpen) setTimeout(() => {
-      if (!pop.matches(":hover") && !pinned) hide();
+      if (!pop.matches(":hover") && !pinned && !typing()) hide();
     }, 120);
   };
   pop.onmouseleave = () => {
     startOpen = false;
-    if (!pinned) hide();
+    if (!pinned && !typing()) hide();
   };
   const onDocDown = (e) => {
     const t = e.target;
@@ -8228,6 +8747,25 @@ async function loadSegmentation(prefix, bucket, ctLike, handlers = {}, opts) {
   const segKeys = await s3ListKeys(prefix, bucket);
   if (!segKeys.length)
     return null;
+  return runSegWorker({
+    ctKeys: [],
+    segKeys,
+    ctBucket: bucket,
+    segBucket: bucket,
+    modality: "SEG",
+    segOnly: { dims: ctLike.dims, ijkToRAS: ctLike.ijkToRAS }
+  }, [], handlers, opts);
+}
+function loadSegmentationFromBuffer(buf, ctLike, handlers = {}, opts) {
+  return runSegWorker({
+    ctKeys: [],
+    segKeys: [],
+    modality: "SEG",
+    segBuffer: buf,
+    segOnly: { dims: ctLike.dims, ijkToRAS: ctLike.ijkToRAS }
+  }, [buf], handlers, opts);
+}
+function runSegWorker(msg, transfer, handlers, opts) {
   return new Promise((resolve, reject) => {
     let w;
     try {
@@ -8268,14 +8806,7 @@ async function loadSegmentation(prefix, bucket, ctLike, handlers = {}, opts) {
       }
     };
     w.onerror = (ev) => done(() => reject(new Error("idc_tools worker: " + (ev.message || ev))));
-    w.postMessage({
-      ctKeys: [],
-      segKeys,
-      ctBucket: bucket,
-      segBucket: bucket,
-      modality: "SEG",
-      segOnly: { dims: ctLike.dims, ijkToRAS: ctLike.ijkToRAS }
-    });
+    w.postMessage(msg, transfer);
   });
 }
 async function loadThumbnail(prefix, bucket, modality, opts) {
@@ -8312,6 +8843,969 @@ async function loadThumbnail(prefix, bucket, modality, opts) {
     w.postMessage({ ctKeys: [mid], segKeys: [], ctBucket: bucket, segBucket: bucket, modality: mod, thumbOnly: true });
   });
 }
+
+// render/demos/gcp-source.ts
+var GHC_ORIGIN = "https://healthcare.googleapis.com";
+var ID = "[A-Za-z0-9._:-]+";
+var PATH_RE = new RegExp(
+  `^projects/(${ID})/locations/(${ID})/datasets/(${ID})/dicomStores/(${ID})(?:/dicomWeb)?(?:/study/([0-9.]+)(?:/series/([0-9.]+))?)?$`
+);
+var UID_RE = /^[0-9.]{1,64}$/;
+function parseGcpParam(raw) {
+  let s = raw.trim().replace(/\/+$/, "");
+  let ver = "v1";
+  if (/^[a-z][a-z0-9+.-]*:/i.test(s)) {
+    let u;
+    try {
+      u = new URL(s);
+    } catch {
+      throw new Error(`not a valid URL: ${raw}`);
+    }
+    if (u.origin !== GHC_ORIGIN) {
+      throw new Error(`only Google Cloud Healthcare stores (${GHC_ORIGIN}) are supported, not ${u.origin}`);
+    }
+    if (u.search || u.hash) throw new Error("a store URL can't carry a query or a fragment");
+    const m2 = u.pathname.match(/^\/(v1(?:beta1|alpha2)?)\/(.+)$/);
+    if (!m2) throw new Error(`not a Healthcare API path: ${u.pathname}`);
+    ver = m2[1];
+    s = m2[2].replace(/\/+$/, "");
+  }
+  s = s.replace(/^\/+/, "");
+  const m = s.match(PATH_RE);
+  if (!m) {
+    throw new Error(
+      `not a DICOM store path: ${raw} \u2014 expected projects/<p>/locations/<l>/datasets/<d>/dicomStores/<s>`
+    );
+  }
+  const path = `projects/${m[1]}/locations/${m[2]}/datasets/${m[3]}/dicomStores/${m[4]}`;
+  return {
+    kind: "gcp",
+    path,
+    root: `${GHC_ORIGIN}/${ver}/${path}/dicomWeb`,
+    label: m[4],
+    ...m[5] ? { study: m[5] } : {},
+    ...m[6] ? { series: m[6] } : {}
+  };
+}
+var SERVICE_SEGMENT = /^(dicom-?web|rs|wado|wado-?rs|qido-?rs)$/i;
+function parseDicomwebParam(raw) {
+  const s = raw.trim().replace(/\/+$/, "");
+  let u;
+  try {
+    u = new URL(s);
+  } catch {
+    throw new Error(`not a valid URL: ${raw}`);
+  }
+  const local = u.hostname === "localhost" || u.hostname === "127.0.0.1" || u.hostname === "[::1]";
+  if (u.protocol !== "https:" && !(u.protocol === "http:" && local)) {
+    throw new Error(`a DICOMweb root must be an https:// URL: ${raw}`);
+  }
+  if (u.origin === GHC_ORIGIN) {
+    throw new Error("a Google Cloud Healthcare store needs sign-in \u2014 name it with ?gcp= instead");
+  }
+  if (u.search || u.hash) throw new Error("a DICOMweb root can't carry a query or a fragment");
+  if (u.username || u.password) throw new Error("a DICOMweb root can't carry a user name or password");
+  const root = u.origin + u.pathname.replace(/\/+$/, "");
+  const segments = u.pathname.split("/").filter(Boolean).map((x) => decodeURIComponent(x));
+  while (segments.length && SERVICE_SEGMENT.test(segments[segments.length - 1])) segments.pop();
+  return { kind: "dicomweb", path: root, root, label: segments.pop() || u.hostname };
+}
+function storeParamName(store) {
+  return store.kind;
+}
+function gcpParamValue(store) {
+  if (store.kind === "dicomweb") return store.root;
+  return store.root === `${GHC_ORIGIN}/v1/${store.path}/dicomWeb` ? store.path : store.root.replace(/\/dicomWeb$/, "");
+}
+function parseStoreInput(raw) {
+  const s = raw.trim();
+  if (/^https?:\/\//i.test(s) && !s.toLowerCase().startsWith(GHC_ORIGIN + "/")) return parseDicomwebParam(s);
+  return parseGcpParam(s);
+}
+var QIDO_FIELDS = [
+  "00081115",
+  // ReferencedSeriesSequence
+  "00620001",
+  // SegmentationType
+  "0008103E",
+  // SeriesDescription
+  "00200011",
+  // SeriesNumber
+  "00200013",
+  // InstanceNumber
+  "00080021",
+  // SeriesDate
+  "00080031"
+  // SeriesTime
+];
+var val = (o, tag) => o?.[tag]?.Value?.[0];
+var str = (o, tag) => {
+  const v = val(o, tag);
+  return v == null ? "" : String(v).trim();
+};
+var num = (o, tag) => {
+  const n = Number.parseInt(str(o, tag), 10);
+  return Number.isFinite(n) ? n : null;
+};
+function qidoToSegs(rows) {
+  const by = /* @__PURE__ */ new Map();
+  for (const r of rows) {
+    const se = str(r, "0020000E"), sop = str(r, "00080018");
+    if (!se || !sop) continue;
+    const inst = num(r, "00200013") ?? Number.MAX_SAFE_INTEGER;
+    const refs = (r["00081115"]?.Value ?? []).map((it) => str(it, "0020000E")).filter(Boolean);
+    const hit = by.get(se);
+    if (hit) {
+      hit.seg.instances++;
+      for (const x of refs) if (!hit.seg.refSeries.includes(x)) hit.seg.refSeries.push(x);
+      if (inst < hit.first) {
+        hit.first = inst;
+        hit.seg.sopUID = sop;
+      }
+      continue;
+    }
+    by.set(se, {
+      first: inst,
+      seg: {
+        seriesUID: se,
+        sopUID: sop,
+        instances: 1,
+        seriesNumber: num(r, "00200011"),
+        description: str(r, "0008103E"),
+        when: str(r, "00080021") + str(r, "00080031"),
+        type: str(r, "00620001").toUpperCase(),
+        refSeries: [...new Set(refs)]
+      }
+    });
+  }
+  return [...by.values()].map((x) => x.seg);
+}
+function orderSegs(segs) {
+  const n = (s) => s.seriesNumber ?? Number.MAX_SAFE_INTEGER;
+  return segs.slice().sort(
+    (a, b) => n(a) - n(b) || a.when.localeCompare(b.when) || a.seriesUID.localeCompare(b.seriesUID)
+  );
+}
+function chooseSeg(segs, want, idc) {
+  if (want.some((u) => idc.segs.has(u))) return null;
+  const wantImg = want.find((u) => idc.images.has(u)) ?? null;
+  const named = segs.find((s) => want.includes(s.seriesUID));
+  if (named) return { seg: named, image: wantImg ?? named.refSeries.find((r) => idc.images.has(r)) ?? null };
+  for (const s of orderSegs(segs)) {
+    if (!decodable(s)) continue;
+    const refs = s.refSeries.filter((r) => idc.images.has(r));
+    if (wantImg ? refs.includes(wantImg) : refs.length) return { seg: s, image: wantImg ?? refs[0] };
+  }
+  return null;
+}
+var decodable = (s) => !s.type || s.type === "BINARY";
+function segAction(seg, current, idcImages) {
+  if (!decodable(seg)) return { kind: "none", why: `${seg.type} segmentations are not supported yet` };
+  if (!seg.refSeries.length || current && seg.refSeries.includes(current)) return { kind: "swap" };
+  const other = seg.refSeries.find((r) => idcImages.has(r));
+  if (other) return { kind: "navigate", image: other };
+  return { kind: "none", why: "drawn on an image series that isn't in IDC" };
+}
+function stripSegs(segs, idcSeries) {
+  return orderSegs(segs).filter((s) => !idcSeries.has(s.seriesUID));
+}
+function gcpShareParams(st, sid, sgid, gcp2, param = "gcp") {
+  const q = new URLSearchParams();
+  q.set("StudyInstanceUIDs", st);
+  const sel = [sid, sgid].filter(Boolean).join(",");
+  if (sel) q.set("SeriesInstanceUIDs", sel);
+  q.set(param, gcp2);
+  return q;
+}
+var NATIVE_TS = /* @__PURE__ */ new Set([
+  "1.2.840.10008.1.2",
+  // implicit VR little endian
+  "1.2.840.10008.1.2.1",
+  // explicit VR little endian
+  "1.2.840.10008.1.2.1.99",
+  // deflated explicit VR little endian
+  "1.2.840.10008.1.2.2"
+  // explicit VR big endian (retired)
+]);
+var EXPLICIT_LE = "1.2.840.10008.1.2.1";
+function part10TransferSyntax(buf) {
+  const b = new Uint8Array(buf);
+  if (b.length < 144 || String.fromCharCode(b[128], b[129], b[130], b[131]) !== "DICM") return null;
+  const dv = new DataView(buf);
+  const LONG = /* @__PURE__ */ new Set(["OB", "OW", "OF", "SQ", "UT", "UN", "OD", "OL", "OV", "UC", "UR"]);
+  let o = 132;
+  while (o + 8 <= b.length) {
+    const group = dv.getUint16(o, true), elem = dv.getUint16(o + 2, true);
+    if (group !== 2) return null;
+    const vr = String.fromCharCode(b[o + 4], b[o + 5]);
+    let len, at;
+    if (LONG.has(vr)) {
+      len = dv.getUint32(o + 8, true);
+      at = o + 12;
+    } else {
+      len = dv.getUint16(o + 6, true);
+      at = o + 8;
+    }
+    if (at + len > b.length) return null;
+    if (elem === 16) {
+      return String.fromCharCode(...b.subarray(at, at + len)).replace(/[\0 ]+$/, "");
+    }
+    o = at + len;
+  }
+  return null;
+}
+var publicFetch = (url, init = {}) => fetch(url, { ...init, credentials: "omit" });
+async function listSegs(store, studyUID, gfetch) {
+  if (!UID_RE.test(studyUID)) throw new Error(`not a DICOM UID: ${studyUID}`);
+  const q = new URLSearchParams({ Modality: "SEG", limit: "5000" });
+  for (const f of QIDO_FIELDS) q.append("includefield", f);
+  const r = await gfetch(`${store.root}/studies/${studyUID}/instances?${q}`, {
+    headers: { Accept: "application/dicom+json" }
+  });
+  if (r.status === 204 || r.status === 404) return [];
+  if (!r.ok) throw new Error(await httpError(r, "searching the store", store));
+  const rows = await r.json();
+  return qidoToSegs(Array.isArray(rows) ? rows : []);
+}
+async function fetchSegInstance(store, studyUID, seg, gfetch, onProgress) {
+  for (const u of [studyUID, seg.seriesUID, seg.sopUID]) {
+    if (!UID_RE.test(u)) throw new Error(`not a DICOM UID: ${u}`);
+  }
+  const url = `${store.root}/studies/${studyUID}/series/${seg.seriesUID}/instances/${seg.sopUID}`;
+  const get = async (ts2) => {
+    const r = await gfetch(url, { headers: { Accept: `application/dicom; transfer-syntax=${ts2}` } });
+    if (!r.ok) throw Object.assign(new Error(await httpError(r, "fetching the segmentation", store)), { status: r.status });
+    return await readWithProgress(r, onProgress);
+  };
+  let buf;
+  try {
+    buf = await get("*");
+  } catch (e) {
+    if (e.status !== 406) throw e;
+    buf = await get(EXPLICIT_LE);
+  }
+  const ts = part10TransferSyntax(buf);
+  if (ts && !NATIVE_TS.has(ts)) {
+    onProgress?.({ msg: `stored as ${ts}; asking the store to decompress it\u2026` });
+    buf = await get(EXPLICIT_LE);
+  }
+  return buf;
+}
+async function readWithProgress(r, onProgress) {
+  const total = Number(r.headers.get("Content-Length")) || 0;
+  if (!r.body || !onProgress) return await r.arrayBuffer();
+  const reader = r.body.getReader();
+  const parts = [];
+  let got = 0;
+  for (; ; ) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    parts.push(value);
+    got += value.byteLength;
+    const mb = (got / 1e6).toFixed(1);
+    onProgress(total ? { msg: `downloading SEG ${mb} MB`, frac: Math.min(1, got / total) } : { msg: `downloading SEG ${mb} MB` });
+  }
+  const out = new Uint8Array(got);
+  let o = 0;
+  for (const p of parts) {
+    out.set(p, o);
+    o += p.byteLength;
+  }
+  return out.buffer;
+}
+async function httpError(r, what, store) {
+  let detail = "";
+  try {
+    const t = await r.text();
+    try {
+      detail = JSON.parse(t)?.error?.message ?? t;
+    } catch {
+      detail = t;
+    }
+  } catch {
+  }
+  const google = store.kind === "gcp";
+  const hint = r.status === 403 ? google ? " \u2014 your Google account needs read access to this store (roles/healthcare.dicomViewer)" : " \u2014 the DICOMweb service refused access" : r.status === 404 ? google ? " \u2014 check the store path" : " \u2014 check the DICOMweb URL" : "";
+  const who = google ? "Google Healthcare" : `DICOMweb (${store.label})`;
+  return `${who} ${r.status} ${what}${hint}${detail ? `: ${detail.slice(0, 200)}` : ""}`;
+}
+
+// render/demos/gcp-auth.ts
+var SCOPE = "https://www.googleapis.com/auth/cloud-healthcare";
+var GIS_SRC = "https://accounts.google.com/gsi/client";
+var KEY = "slicerrad:gcp-token";
+var URL_TOKEN_LIFE = 55 * 6e4;
+var MARGIN = 3e4;
+var AuthError = class extends Error {
+  name = "AuthError";
+};
+var tok = load();
+var listeners = /* @__PURE__ */ new Set();
+function load() {
+  try {
+    const t = JSON.parse(sessionStorage.getItem(KEY) || "null");
+    return t && typeof t.access === "string" && typeof t.exp === "number" && t.exp > Date.now() ? t : null;
+  } catch {
+    return null;
+  }
+}
+function save(t) {
+  tok = t;
+  try {
+    if (t) sessionStorage.setItem(KEY, JSON.stringify(t));
+    else sessionStorage.removeItem(KEY);
+  } catch {
+  }
+  for (const f of listeners) f();
+}
+function clientId() {
+  const id = globalThis.__SLICERRAD_CONFIG?.googleClientId;
+  return typeof id === "string" ? id.trim() : "";
+}
+function hasValidToken() {
+  return !!tok && tok.exp - MARGIN > Date.now();
+}
+function tokenInfo() {
+  return hasValidToken() ? { source: tok.source, exp: tok.exp } : null;
+}
+function onAuthChange(f) {
+  listeners.add(f);
+  return () => listeners.delete(f);
+}
+function takeUrlToken() {
+  const u = new URL(globalThis.location.href);
+  const t = u.searchParams.get("token");
+  if (t == null) return false;
+  u.searchParams.delete("token");
+  history.replaceState(history.state, "", u.pathname + u.search + u.hash);
+  if (!t.trim()) return false;
+  save({ access: t.trim(), exp: Date.now() + URL_TOKEN_LIFE, source: "url" });
+  return true;
+}
+var gisLoad = null;
+var client = null;
+var pending = null;
+function loadGis() {
+  const ready = () => globalThis.google?.accounts?.oauth2;
+  return gisLoad ??= new Promise((resolve, reject) => {
+    if (ready()) return resolve(ready());
+    const s = document.createElement("script");
+    s.src = GIS_SRC;
+    s.async = true;
+    s.onload = () => ready() ? resolve(ready()) : reject(new Error("Google sign-in loaded without its OAuth API"));
+    s.onerror = () => {
+      gisLoad = null;
+      reject(new Error("couldn't load Google sign-in \u2014 is accounts.google.com blocked?"));
+    };
+    document.head.appendChild(s);
+  });
+}
+function settle(err) {
+  const p = pending;
+  pending = null;
+  if (err) p?.reject(err);
+  else p?.resolve();
+}
+async function prepareSignIn() {
+  const id = clientId();
+  if (!id) throw new Error("Google sign-in isn't configured for this deployment (no OAuth client ID)");
+  const oauth2 = await loadGis();
+  if (client) return;
+  client = oauth2.initTokenClient({
+    client_id: id,
+    scope: SCOPE,
+    prompt: "",
+    // deno-lint-ignore no-explicit-any
+    callback: (r) => {
+      if (r.error) return settle(new Error(`Google sign-in failed: ${r.error_description || r.error}`));
+      if (!oauth2.hasGrantedAllScopes(r, SCOPE)) {
+        return settle(new Error("Google sign-in didn't grant access to Cloud Healthcare \u2014 tick the box and try again"));
+      }
+      save({ access: r.access_token, exp: Date.now() + Number(r.expires_in || 3600) * 1e3, source: "google" });
+      settle(null);
+    },
+    // deno-lint-ignore no-explicit-any
+    error_callback: (e) => {
+      settle(new Error(
+        e?.type === "popup_closed" ? "the sign-in window was closed" : e?.type === "popup_failed_to_open" ? "the browser blocked the sign-in popup \u2014 allow popups for this site" : `Google sign-in failed: ${e?.message || e?.type || "unknown error"}`
+      ));
+    }
+  });
+}
+function signIn() {
+  if (!client) return Promise.reject(new Error("Google sign-in isn't ready yet"));
+  settle(new Error("superseded by a newer sign-in"));
+  const p = new Promise((resolve, reject) => pending = { resolve, reject });
+  client.requestAccessToken({ prompt: "" });
+  return p;
+}
+function signOut() {
+  const t = tok;
+  save(null);
+  if (t?.source === "google") globalThis.google?.accounts?.oauth2?.revoke?.(t.access, () => {
+  });
+}
+async function gcpFetch(url, init = {}) {
+  if (!url.startsWith(GHC_ORIGIN + "/")) {
+    throw new Error(`refusing to send the Google token to ${new URL(url, globalThis.location?.href).origin}`);
+  }
+  if (!hasValidToken()) throw new AuthError("not signed in to Google");
+  const headers = new Headers(init.headers);
+  headers.set("Authorization", `Bearer ${tok.access}`);
+  const r = await fetch(url, { ...init, headers, credentials: "omit" });
+  if (r.status === 401) {
+    save(null);
+    throw new AuthError("Google turned the sign-in down (expired or revoked) \u2014 sign in again");
+  }
+  return r;
+}
+
+// render/demos/idc-share.ts
+function studyShareURL(src) {
+  const u = new URL(globalThis.location.origin + globalThis.location.pathname);
+  if (src.gcp && src.st) {
+    u.search = gcpShareParams(src.st, src.sid, src.sgid, src.gcp, src.storeParam ?? "gcp").toString();
+    return u.toString();
+  }
+  if (src.st) u.searchParams.set("StudyInstanceUIDs", src.st);
+  u.searchParams.set("series", src.c);
+  if (src.cb && src.cb !== "idc-open-data") u.searchParams.set("bucket", src.cb);
+  if (src.s) u.searchParams.set("seg", src.s);
+  if (src.sb && src.sb !== "idc-open-data") u.searchParams.set("segBucket", src.sb);
+  if (src.m && src.m !== "CT") u.searchParams.set("modality", src.m);
+  const pid = (src.sd.split("\xB7")[0] || "").trim();
+  if (pid && pid !== "IDC") u.searchParams.set("patient", pid);
+  if (src.col && src.col !== "IDC") u.searchParams.set("collection", src.col);
+  return u.toString();
+}
+var OVERLAY_CSS = "position:fixed;inset:0;z-index:2000;background:rgba(5,6,10,.85);display:flex;align-items:center;justify-content:center;";
+var CARD_CSS = "background:#11141d;border:1px solid #33507e;border-radius:10px;padding:20px 24px;width:600px;max-width:92vw;font:13px -apple-system,system-ui,sans-serif;color:#d6e2f2;";
+function shareStudy(src) {
+  if (document.getElementById("idc-share")) return;
+  const here = studyShareURL(src);
+  const portal = src.st && ohifViewerURL(src.st) || "";
+  const overlay = document.createElement("div");
+  overlay.id = "idc-share";
+  overlay.style.cssText = OVERLAY_CSS;
+  const esc2 = (s) => s.replace(/"/g, "&quot;");
+  const row = (label, url, hint) => `
+    <div style="margin:0 0 14px;">
+      <div style="color:#9fd0b3;font-weight:600;margin-bottom:4px;">${label}</div>
+      <div style="display:flex;gap:6px;">
+        <input readonly value="${esc2(url)}" style="flex:1;font:12px ui-monospace,monospace;color:#d6e2f2;
+          background:#0b0e16;border:1px solid #33507e;border-radius:4px;padding:6px 8px;">
+        <button data-copy="${esc2(url)}" style="font:600 12px -apple-system,system-ui,sans-serif;color:#d6e2f2;
+          background:#1b2740;border:1px solid #33507e;border-radius:4px;padding:6px 12px;cursor:pointer;">Copy</button>
+      </div>
+      <div style="color:#5a6b85;font-size:11px;margin-top:3px;">${hint}</div>
+    </div>`;
+  overlay.innerHTML = `
+    <div style="${CARD_CSS}">
+      <h3 style="margin:0 0 4px;color:#fff;">Share study</h3>
+      <p style="margin:0 0 16px;color:#9fb3d0;">${src.sd}${src.st ? " \xB7 " + src.st : ""}</p>
+      ${row("Open in SlicerLive (this viewer)", here, src.gcp ? src.storeParam === "dicomweb" ? "Reopens this study here with the same public DICOMweb segmentation store \u2014 no sign-in needed." : "Reopens this study here with the same segmentation store \u2014 whoever opens it signs in with their own Google account." : "Reopens this study in the SlicerLive BIR reader (OHIF-style + direct-S3 params).")}
+      ${portal ? row("Open in IDC OHIF portal", portal, src.gcp ? `The canonical IDC viewer link for the same study. <span style="color:#e0b45a;">It shows only
+          the series in IDC \u2014 segmentations from the ${src.storeParam === "dicomweb" ? "DICOMweb" : "Google Cloud"}
+          store will not appear there.</span>` : "The canonical IDC viewer link for the same study.") : ""}
+      <div style="text-align:right;margin-top:6px;">
+        <button id="idc-share-close" style="font:600 12px -apple-system,system-ui,sans-serif;color:#9fb3d0;
+          background:none;border:none;cursor:pointer;padding:6px 4px;">Close</button>
+      </div>
+    </div>`;
+  document.body.appendChild(overlay);
+  const close = () => overlay.remove();
+  overlay.addEventListener("click", (e) => e.target === overlay && close());
+  overlay.querySelector("#idc-share-close").addEventListener("click", close);
+  for (const b of overlay.querySelectorAll("button[data-copy]")) {
+    b.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(b.dataset.copy);
+        b.textContent = "Copied \u2713";
+        setTimeout(() => b.textContent = "Copy", 1400);
+      } catch {
+        b.textContent = "Copy failed";
+      }
+    });
+  }
+}
+var DL_LANES = Math.max(2, Math.min(6, (navigator.hardwareConcurrency || 4) - 1));
+var safeName = (s) => s.replace(/[^A-Za-z0-9._-]+/g, "_").slice(0, 80) || "study";
+async function downloadStudy(src, seriesList, onProgress, opts) {
+  let root;
+  if (opts?.root) root = opts.root;
+  else {
+    const picker = globalThis.showDirectoryPicker;
+    if (!picker) throw new Error("File System Access API unavailable \u2014 cannot pick a download folder");
+    root = await picker({ mode: "readwrite", id: "slicerlive-idc-download" });
+  }
+  onProgress(0, 0, 0, "listing series\u2026");
+  const studyDir = await root.getDirectoryHandle(
+    safeName(`${src.col}_${(src.st || src.c).slice(-12)}`),
+    { create: true }
+  );
+  const tasks = [];
+  let total = 0, sn = 0;
+  for (const s of seriesList) {
+    onProgress(0, total, 0, `listing ${s.modality} ${s.seriesDescription || s.prefix.slice(0, 8) + "\u2026"}\u2026`);
+    let keys = await s3ListKeys(s.prefix, s.bucket);
+    if (!keys.length) continue;
+    if (opts?.maxFilesPerSeries) keys = keys.slice(0, opts.maxFilesPerSeries);
+    total += keys.length;
+    const dir = await studyDir.getDirectoryHandle(
+      safeName(`${s.seriesNumber || ++sn}_${s.modality}_${s.prefix.slice(0, 8)}`),
+      { create: true }
+    );
+    tasks.push({ dir, base: idcS3(s.bucket), keys });
+  }
+  if (!total) throw new Error("no DICOM objects found to download");
+  onProgress(0, total, 0, `downloading ${total} files (${DL_LANES} at a time)\u2026`);
+  let done = 0, bytes = 0;
+  const errors = [];
+  for (const task of tasks) {
+    let next = 0;
+    const lane = async () => {
+      while (next < task.keys.length) {
+        const key = task.keys[next++];
+        try {
+          const resp = await fetchRetry(task.base + key, {});
+          const buf = await resp.arrayBuffer();
+          const fname = safeName(key.split("/").pop() || `obj-${done}.dcm`);
+          const fh = await task.dir.getFileHandle(fname, { create: true });
+          const w = await fh.createWritable();
+          await w.write(buf);
+          await w.close();
+          bytes += buf.byteLength;
+        } catch (e) {
+          errors.push(`${key}: ${e.message}`);
+        }
+        done++;
+        if (done % 5 === 0 || done === total) onProgress(done, total, bytes, `${done}/${total} files`);
+      }
+    };
+    await Promise.all(Array.from({ length: DL_LANES }, lane));
+  }
+  const mb = (bytes / 1e6).toFixed(0);
+  onProgress(
+    done,
+    total,
+    bytes,
+    `saved ${done - errors.length}/${total} files (${mb} MB) to \u201C${root.name}/${studyDir.name}\u201D` + (errors.length ? ` \u2014 ${errors.length} failed` : "")
+  );
+  if (errors.length) console.warn("IDC download errors:", errors.slice(0, 10));
+}
+async function downloadStudyWithDialog(src, listAll) {
+  if (document.getElementById("idc-download")) return;
+  const overlay = document.createElement("div");
+  overlay.id = "idc-download";
+  overlay.style.cssText = OVERLAY_CSS;
+  overlay.innerHTML = `
+    <div style="${CARD_CSS.replace("width:600px", "width:560px")}">
+      <h3 style="margin:0 0 4px;color:#fff;">Downloading study</h3>
+      <p style="margin:0 0 6px;color:#9fb3d0;">${src.sd}${src.st ? " \xB7 " + src.st : ""}</p>
+      <p style="margin:0 0 14px;color:#5a6b85;font-size:11px;">${src.lic || "NCI Imaging Data Commons \u2014 open data"}${src.gcp ? `<br>IDC's public series only \u2014 segmentations from the ${src.storeParam === "dicomweb" ? "DICOMweb" : "Google Cloud"} store are not included.` : ""}</p>
+      <div style="height:8px;background:#0b0e16;border:1px solid #1b2740;border-radius:5px;overflow:hidden;">
+        <div id="idc-dl-bar" style="height:100%;width:0%;background:#2b6cb0;transition:width .2s;"></div>
+      </div>
+      <p id="idc-dl-note" style="margin:10px 0 0;color:#9fb3d0;font-variant-numeric:tabular-nums;">starting\u2026</p>
+      <div style="text-align:right;margin-top:12px;">
+        <button id="idc-dl-close" style="font:600 12px -apple-system,system-ui,sans-serif;color:#9fb3d0;
+          background:none;border:none;cursor:pointer;padding:6px 4px;">Close</button>
+      </div>
+    </div>`;
+  document.body.appendChild(overlay);
+  const bar = overlay.querySelector("#idc-dl-bar");
+  const note = overlay.querySelector("#idc-dl-note");
+  const closeBtn = overlay.querySelector("#idc-dl-close");
+  closeBtn.addEventListener("click", () => overlay.remove());
+  try {
+    const loaded = [{ prefix: src.c, bucket: src.cb, modality: src.m }];
+    if (src.s) loaded.push({ prefix: src.s, bucket: src.sb || "idc-open-data", modality: "SEG" });
+    const seriesList = listAll ? await listAll().catch(() => loaded) : loaded;
+    await downloadStudy(src, seriesList.length ? seriesList : loaded, (done, total, bytes, msg) => {
+      bar.style.width = (total ? 100 * done / total : 0).toFixed(1) + "%";
+      note.textContent = total ? `${done.toLocaleString("en-US")} / ${total.toLocaleString("en-US")} files \xB7 ${(bytes / 1e6).toFixed(0)} MB \u2014 ${msg}` : msg;
+    });
+    bar.style.width = "100%";
+    closeBtn.textContent = "Done";
+  } catch (err) {
+    note.textContent = "download failed: " + err.message;
+    note.style.color = "#ff6b74";
+    closeBtn.textContent = "Close";
+  }
+}
+globalThis.__slicerLiveIdc = {
+  studyShareURL,
+  shareStudy,
+  downloadStudy,
+  downloadStudyWithDialog
+};
+
+// render/demos/gcp-panel.ts
+var RECENT_KEY = "slicerrad:gcp-recent";
+var INPUT_HINT = "A Google Cloud store path or its https://healthcare.googleapis.com/\u2026 URL (sign-in), or the https:// root of a public DICOMweb service (no sign-in).";
+var MAX_RECENT = 8;
+var skipKey = (s) => `slicerrad:gcp-skip:${s.path}`;
+function readStoreParam(params) {
+  const dicomweb = params.get("dicomweb");
+  const gcp2 = params.get("gcp");
+  const [raw, parse] = dicomweb?.trim() ? [dicomweb, parseDicomwebParam] : gcp2?.trim() ? [gcp2, parseGcpParam] : [null, null];
+  if (raw == null || !parse) return { raw: null, store: null, segs: [] };
+  if (dicomweb?.trim() && gcp2?.trim()) console.warn("[gcp] both ?dicomweb= and ?gcp= given; using ?dicomweb=");
+  try {
+    return { raw, store: parse(raw), segs: [] };
+  } catch (e) {
+    return { raw, store: null, segs: [], error: e.message };
+  }
+}
+function fetchFor(store) {
+  return store.kind === "dicomweb" ? publicFetch : gcpFetch;
+}
+async function connectGcp(st, studyUID, onStatus) {
+  const store = st.store;
+  if (!store) return st;
+  if (store.kind === "dicomweb") {
+    onStatus(`searching ${store.label} for segmentations\u2026`);
+    try {
+      const segs = await listSegs(store, studyUID, publicFetch);
+      remember(store);
+      return { ...st, segs };
+    } catch (e) {
+      console.warn("[dicomweb]", e);
+      return { ...st, error: e.message };
+    }
+  }
+  for (let attempt = 0; ; attempt++) {
+    if (!hasValidToken()) {
+      if (session(skipKey(store))) return { ...st, skipped: true };
+      const choice = await gate(store, attempt ? "Google turned that sign-in down \u2014 sign in again." : void 0);
+      if (choice === "skip") {
+        session(skipKey(store), "1");
+        return { ...st, skipped: true };
+      }
+    }
+    onStatus(`searching ${store.label} for segmentations\u2026`);
+    try {
+      const segs = await listSegs(store, studyUID, gcpFetch);
+      remember(store);
+      return { ...st, segs };
+    } catch (e) {
+      if (e instanceof AuthError && attempt === 0) continue;
+      console.warn("[gcp]", e);
+      return { ...st, error: e.message };
+    }
+  }
+}
+function gate(store, note) {
+  return new Promise((resolve) => {
+    const id = clientId();
+    const ov = modal("gcp-gate", `
+      <h3>Segmentations from Google Cloud</h3>
+      <p>This link adds segmentations from a Google Cloud Healthcare DICOM store:</p>
+      <p class="mono">${esc(store.path)}</p>
+      <p>Sign in with a Google account that can read it to see them over the IDC images.
+        The images themselves are public and open either way.</p>
+      ${note ? `<p class="err">${esc(note)}</p>` : ""}
+      ${id ? "" : `<p class="dim">Sign-in isn't configured for this deployment (no OAuth client ID).
+        For testing, add <code>&amp;token=</code> with the output of
+        <code>gcloud auth print-access-token</code> to the URL.</p>`}
+      <p class="err" data-err hidden></p>
+      <div class="actions">
+        <button class="link" data-act="skip">Continue without</button>
+        <button class="primary" data-act="signin" disabled>Sign in with Google</button>
+      </div>`);
+    const btn = ov.querySelector("[data-act=signin]");
+    const errEl = ov.querySelector("[data-err]");
+    const showErr = (m) => {
+      errEl.textContent = m;
+      errEl.hidden = false;
+    };
+    const done = (c) => {
+      ov.remove();
+      document.removeEventListener("keydown", onKey);
+      resolve(c);
+    };
+    const onKey = (e) => e.key === "Escape" && done("skip");
+    document.addEventListener("keydown", onKey);
+    ov.querySelector("[data-act=skip]").addEventListener("click", () => done("skip"));
+    if (id) {
+      btn.textContent = "Loading Google sign-in\u2026";
+      prepareSignIn().then(() => {
+        btn.disabled = false;
+        btn.textContent = "Sign in with Google";
+        btn.focus();
+      }, (e) => showErr(e.message));
+    }
+    btn.addEventListener("click", () => {
+      btn.disabled = true;
+      errEl.hidden = true;
+      signIn().then(() => done("signin"), (e) => {
+        showErr(e.message);
+        btn.disabled = false;
+      });
+    });
+  });
+}
+function openDataSources(state) {
+  if (document.getElementById("gcp-sources")) return;
+  const ov = modal("gcp-sources", `
+    <h3>Data sources</h3>
+    <div class="sec first">
+      <div class="lbl">Primary</div>
+      <p>NCI Imaging Data Commons \u2014 public, no sign-in. Images and IDC's own segmentations.</p>
+    </div>
+    <div class="sec">
+      <div class="lbl">Secondary \u2014 segmentations from a DICOM store</div>
+      <div data-current></div>
+      <div class="row" style="margin-top:8px;">
+        <input data-input spellcheck="false" autocomplete="off"
+          placeholder="projects/\u2026/dicomStores/\u2026  or  https://\u2026 (public DICOMweb)">
+        <button class="primary" data-act="apply" disabled>Apply</button>
+      </div>
+      <p class="dim" data-valid style="margin-top:4px;">${INPUT_HINT}</p>
+      <div data-recent></div>
+    </div>
+    <div class="sec">
+      <div class="lbl">Google account</div>
+      <div data-auth></div>
+    </div>
+    <div class="actions"><button class="link" data-act="close">Close</button></div>`);
+  const $ = (sel) => ov.querySelector(sel);
+  const input = $("[data-input]");
+  const applyBtn = $("[data-act=apply]");
+  const valid = $("[data-valid]");
+  const cur = $("[data-current]");
+  if (state.store) {
+    const what = state.error ? `<p class="err">${esc(state.error)}</p>` : state.skipped ? `<p class="warn">Not signed in \u2014 its segmentations aren't shown. Sign in below.</p>` : state.store.kind === "dicomweb" ? `<p>Public DICOMweb, no sign-in. ${state.segs.length ? `${state.segs.length} segmentation series for this study.` : "No segmentations for this study."}</p>` : `<p>${state.segs.length ? `${state.segs.length} segmentation series for this study.` : "No segmentations for this study."}</p>`;
+    cur.innerHTML = `<p class="mono">${esc(state.store.path)}</p>${what}
+      <div class="row"><button data-act="remove">Remove</button></div>`;
+    cur.querySelector("[data-act=remove]").addEventListener("click", () => go(null, state));
+  } else {
+    cur.innerHTML = state.error ? `<p class="err">The link's store couldn't be used: ${esc(state.error)}</p>` : `<p>None.</p>`;
+  }
+  let parsed = null;
+  input.addEventListener("input", () => {
+    const v = input.value.trim();
+    parsed = null;
+    valid.className = "dim";
+    if (!v) valid.textContent = INPUT_HINT;
+    else {
+      try {
+        parsed = parseStoreInput(v);
+        valid.textContent = parsed.kind === "dicomweb" ? `\u2713 ${parsed.label} (public DICOMweb at ${new URL(parsed.root).host}, no sign-in)` : `\u2713 ${parsed.label} (project ${parsed.path.split("/")[1]})`;
+      } catch (e) {
+        valid.textContent = e.message;
+        valid.className = "err";
+      }
+    }
+    applyBtn.disabled = !parsed || parsed.root === state.store?.root;
+  });
+  input.addEventListener("keydown", (e) => e.key === "Enter" && !applyBtn.disabled && applyBtn.click());
+  applyBtn.addEventListener("click", () => parsed && go(parsed, state));
+  const recentEl = $("[data-recent]");
+  const drawRecent = () => {
+    const list = recent().filter((v) => v !== (state.store && gcpParamValue(state.store)));
+    recentEl.innerHTML = list.length ? `<div class="dim" style="margin:8px 0 4px;">Recent</div>` : "";
+    for (const v of list) {
+      let s;
+      try {
+        s = parseStoreInput(v);
+      } catch {
+        continue;
+      }
+      const where = s.kind === "dicomweb" ? `DICOMweb \xB7 ${new URL(s.root).host}` : `${s.path.split("/")[1]} \xB7 ${s.path.split("/")[5]}`;
+      const r = document.createElement("div");
+      r.className = "row recent";
+      r.innerHTML = `<button class="pick" title="${esc(s.path)}"><b>${esc(s.label)}</b>
+        <span class="dim">${esc(where)}</span></button>
+        <button class="link" title="Forget this store">\u2715</button>`;
+      const [pick, forget] = r.querySelectorAll("button");
+      pick.addEventListener("click", () => go(s, state));
+      forget.addEventListener("click", () => {
+        setRecent(recent().filter((x) => x !== v));
+        drawRecent();
+      });
+      recentEl.appendChild(r);
+    }
+  };
+  drawRecent();
+  const authEl = $("[data-auth]");
+  const id = clientId();
+  if (id) prepareSignIn().then(drawAuth, () => {
+  });
+  function drawAuth() {
+    const t = tokenInfo();
+    if (t) {
+      const min = Math.max(1, Math.round((t.exp - Date.now()) / 6e4));
+      authEl.innerHTML = `<p>${t.source === "google" ? "Signed in with Google" : "Using the access token from the link (?token=)"}
+        \u2014 valid for about ${min} more minute${min === 1 ? "" : "s"}.</p>
+        <div class="row"><button data-act="signout">Sign out</button></div>`;
+      authEl.querySelector("[data-act=signout]").addEventListener("click", () => signOut());
+      return;
+    }
+    authEl.innerHTML = `<p>Not signed in. Public IDC data and public DICOMweb stores need no sign-in;
+        a Google Cloud store does.</p>
+      ${id ? "" : `<p class="dim">Sign-in isn't configured for this deployment (no OAuth client ID).</p>`}
+      <p class="err" data-err hidden></p>
+      <div class="row"><button class="primary" data-act="signin" ${id ? "" : "disabled"}>Sign in with Google</button></div>`;
+    const b = authEl.querySelector("[data-act=signin]");
+    const err = authEl.querySelector("[data-err]");
+    b.addEventListener("click", () => {
+      b.disabled = true;
+      signIn().then(() => {
+        if (state.store?.kind === "gcp" && (state.skipped || state.error)) {
+          session(skipKey(state.store), null);
+          location.reload();
+        }
+      }, (e) => {
+        err.textContent = e.message;
+        err.hidden = false;
+        b.disabled = false;
+      });
+    });
+  }
+  drawAuth();
+  const unsub = onAuthChange(drawAuth);
+  const close = () => {
+    unsub();
+    document.removeEventListener("keydown", onKey);
+    ov.remove();
+  };
+  const onKey = (e) => e.key === "Escape" && close();
+  document.addEventListener("keydown", onKey);
+  ov.addEventListener("click", (e) => e.target === ov && close());
+  $("[data-act=close]").addEventListener("click", close);
+  input.focus();
+}
+function go(store, state) {
+  const u = new URL(location.href);
+  const fromStore = new Set(state.segs.map((s) => s.seriesUID));
+  for (const k of ["SeriesInstanceUIDs", "initialSeriesInstanceUID", "seriesUID"]) {
+    const keep = (u.searchParams.get(k) ?? "").split(",").map((x) => x.trim()).filter((x) => x && !fromStore.has(x));
+    if (keep.length) u.searchParams.set(k, keep.join(","));
+    else u.searchParams.delete(k);
+  }
+  u.searchParams.delete("gcp");
+  u.searchParams.delete("dicomweb");
+  if (store) {
+    session(skipKey(store), null);
+    u.searchParams.set(storeParamName(store), gcpParamValue(store));
+    if (store.study && !u.searchParams.get("StudyInstanceUIDs")) u.searchParams.set("StudyInstanceUIDs", store.study);
+  }
+  location.href = u.toString();
+}
+function storeNotice(text, warn, action) {
+  const viewer = document.getElementById("viewer");
+  const bar0 = document.getElementById("bir-bar");
+  if (!viewer || !bar0 || bar0.parentElement !== viewer) return;
+  document.getElementById("gcp-notice")?.remove();
+  const bar = document.createElement("div");
+  bar.id = "gcp-notice";
+  bar.style.cssText = `flex:0 0 auto;display:flex;align-items:center;gap:10px;padding:7px 12px;background:${warn ? "rgba(255,107,116,.12)" : "rgba(110,160,255,.11)"};border-bottom:1px solid ${warn ? "rgba(255,107,116,.35)" : "rgba(110,160,255,.3)"};color:${warn ? "#ff9aa1" : "#9fc0ff"};font:500 12px -apple-system,system-ui,sans-serif;line-height:1.45;`;
+  const msg = document.createElement("div");
+  msg.style.cssText = "flex:1 1 auto;min-width:0;overflow-wrap:anywhere;";
+  msg.textContent = text;
+  bar.appendChild(msg);
+  if (action) {
+    const b = document.createElement("button");
+    b.textContent = action.label;
+    b.style.cssText = "flex:0 0 auto;font:600 12px -apple-system,system-ui,sans-serif;color:inherit;background:none;border:1px solid currentColor;border-radius:4px;padding:3px 10px;cursor:pointer;";
+    b.addEventListener("click", action.run);
+    bar.appendChild(b);
+  }
+  const x = document.createElement("button");
+  x.textContent = "\xD7";
+  x.title = "Dismiss";
+  x.style.cssText = "flex:0 0 auto;background:none;border:0;color:inherit;font:700 16px/1 system-ui;cursor:pointer;opacity:.7;padding:0 2px;";
+  const dismiss = () => {
+    bar.remove();
+    globalThis.dispatchEvent(new Event("resize"));
+  };
+  x.addEventListener("click", dismiss);
+  bar.appendChild(x);
+  bar0.insertAdjacentElement("afterend", bar);
+  globalThis.dispatchEvent(new Event("resize"));
+}
+function noticeForState(state, open) {
+  if (state.raw == null) return;
+  const name = state.store?.label ?? "the segmentation store";
+  const dlg = { label: "Data sources\u2026", run: open };
+  if (state.error) {
+    storeNotice(`Segmentations from ${name} aren't shown \u2014 ${state.error}`, true, dlg);
+  } else if (state.skipped) {
+    storeNotice(`Not signed in to Google, so the segmentations in ${name} aren't shown.`, false, {
+      label: "Sign in\u2026",
+      run: open
+    });
+  } else if (!state.segs.length) {
+    storeNotice(`${name} has no segmentations for this study.`, false, dlg);
+  }
+}
+function recent() {
+  try {
+    const v = JSON.parse(localStorage.getItem(RECENT_KEY) || "[]");
+    return Array.isArray(v) ? v.filter((x) => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+}
+function setRecent(list) {
+  try {
+    localStorage.setItem(RECENT_KEY, JSON.stringify(list.slice(0, MAX_RECENT)));
+  } catch {
+  }
+}
+function remember(store) {
+  const v = gcpParamValue(store);
+  setRecent([v, ...recent().filter((x) => x !== v)]);
+}
+function session(key, val2) {
+  try {
+    if (val2 === void 0) return sessionStorage.getItem(key);
+    if (val2 === null) sessionStorage.removeItem(key);
+    else sessionStorage.setItem(key, val2);
+  } catch {
+  }
+  return null;
+}
+var STYLE = `
+.gcp-card h3 { margin:0 0 8px; color:#fff; font-size:15px; }
+.gcp-card p { margin:0 0 8px; color:#9fb3d0; line-height:1.45; }
+.gcp-card code, .gcp-card .mono { font:12px ui-monospace,Menlo,monospace; color:#d6e2f2; word-break:break-all; }
+.gcp-card .err { color:#ff6b74; }
+.gcp-card .warn { color:#f0c674; }
+.gcp-card .dim { color:#5a6b85; font-size:11px; }
+.gcp-card .sec { border-top:1px solid #1b2740; padding-top:10px; margin-top:10px; }
+.gcp-card .sec.first { border-top:none; padding-top:0; }
+.gcp-card .lbl { color:#9fd0b3; font-weight:600; margin-bottom:4px; }
+.gcp-card .row { display:flex; gap:6px; align-items:center; }
+.gcp-card .actions { display:flex; gap:8px; justify-content:flex-end; margin-top:14px; }
+.gcp-card button { font:600 12px -apple-system,system-ui,sans-serif; color:#d6e2f2; background:#1b2740;
+  border:1px solid #33507e; border-radius:4px; padding:6px 12px; cursor:pointer; }
+.gcp-card button.primary { background:#2b6cb0; border-color:#2b6cb0; color:#fff; }
+.gcp-card button.link { background:none; border:none; color:#9fb3d0; padding:6px 4px; }
+.gcp-card button:disabled { opacity:.45; cursor:default; }
+.gcp-card input { flex:1; min-width:0; font:12px ui-monospace,Menlo,monospace; color:#d6e2f2;
+  background:#0b0e16; border:1px solid #33507e; border-radius:4px; padding:6px 8px; }
+.gcp-card .recent { margin-bottom:4px; }
+.gcp-card .recent .pick { flex:1; min-width:0; text-align:left; font-weight:400; background:#0b0e16;
+  border-color:#1b2740; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.gcp-card .recent .pick:hover { border-color:#33507e; }
+`;
+function modal(id, html) {
+  if (!document.getElementById("gcp-style")) {
+    const s = document.createElement("style");
+    s.id = "gcp-style";
+    s.textContent = STYLE;
+    document.head.appendChild(s);
+  }
+  const ov = document.createElement("div");
+  ov.id = id;
+  ov.style.cssText = OVERLAY_CSS;
+  ov.innerHTML = `<div class="gcp-card" style="${CARD_CSS}">${html}</div>`;
+  document.body.appendChild(ov);
+  return ov;
+}
+var esc = (s) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 
 // render/demos/bir.ts
 var PLANE_COLOR = {
@@ -8414,9 +9908,10 @@ var ICONS = {
   thumbs: I(`<rect x="3" y="3" width="7" height="7"/><rect x="3" y="13" width="7" height="7"/><path d="M13 5h8M13 9h6M13 15h8M13 19h6"/>`),
   // IDC actions
   share: I(`<circle cx="18" cy="5" r="2.6"/><circle cx="6" cy="12" r="2.6"/><circle cx="18" cy="19" r="2.6"/><path d="M8.3 10.8l7.4-4.3M8.3 13.2l7.4 4.3"/>`),
-  download: I(`<path d="M12 3v11m0 0l-4-4m4 4l4-4"/><path d="M4 17v2a2 2 0 002 2h12a2 2 0 002-2v-2"/>`)
+  download: I(`<path d="M12 3v11m0 0l-4-4m4 4l4-4"/><path d="M4 17v2a2 2 0 002 2h12a2 2 0 002-2v-2"/>`),
+  cloud: I(`<path d="M7 18h10.5a4 4 0 00.6-7.95A6 6 0 006.3 9.2 4.4 4.4 0 007 18z"/>`)
 };
-var STYLE = `
+var STYLE2 = `
 #bir-toolbar { display:flex; align-items:center; gap:2px; padding:3px 8px; background:#0b0e16;
   border-bottom:1px solid #1b2740; flex-wrap:wrap; }
 #bir-toolbar .sep { width:1px; height:28px; background:#1b2740; margin:0 6px; }
@@ -8448,6 +9943,10 @@ var STYLE = `
 #bir-strip .item.no-thumb .cap { padding:5px 6px; }
 #bir-strip .cap .mod { flex:0 0 auto; font-weight:700; color:#cfe0f5; background:#1b2740;
   border-radius:3px; padding:0 4px; }
+#bir-strip .cap .tag { flex:0 0 auto; font-weight:700; color:#0b0e16; background:#9fd0b3;
+  border-radius:3px; padding:0 4px; }
+#bir-strip .item.disabled { opacity:.45; cursor:not-allowed; }
+#bir-strip .item.disabled:hover { border-color:#1b2740; }
 #bir-strip .cap .txt { min-width:0; overflow:hidden; text-overflow:ellipsis;
   display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; }
 .bir-cell-selected { outline:1px solid #2b6cb0; outline-offset:-1px; }
@@ -8458,7 +9957,7 @@ function mountBir(cfg) {
   if (!document.getElementById("bir-style")) {
     const st = document.createElement("style");
     st.id = "bir-style";
-    st.textContent = STYLE;
+    st.textContent = STYLE2;
     document.head.appendChild(st);
   }
   let tool = "scroll";
@@ -8469,7 +9968,7 @@ function mountBir(cfg) {
   let annState = 0;
   let crossRas = null;
   const measurements = [];
-  let pending = null;
+  let pending2 = null;
   let layout = "fourUp";
   const overlays = /* @__PURE__ */ new Map();
   for (const p of cfg.planes) {
@@ -8575,13 +10074,17 @@ function mountBir(cfg) {
     if (!w || !h) return;
     if (localizerOn) {
       const nAxis = { sagittal: 0, coronal: 1, axial: 2 };
+      const rasOf = (q) => {
+        const a = nAxis[q];
+        return cfg.rasLo[a] + cfg.off01(q) * (cfg.rasHi[a] - cfg.rasLo[a]);
+      };
       for (const q of cfg.planes) {
         if (q === p) continue;
         const free = [0, 1, 2].find((a2) => a2 !== nAxis[p] && a2 !== nAxis[q]);
         const mk = (t) => {
           const r = [0, 0, 0];
-          r[nAxis[p]] = cfg.offsetMm(p);
-          r[nAxis[q]] = cfg.offsetMm(q);
+          r[nAxis[p]] = rasOf(p);
+          r[nAxis[q]] = rasOf(q);
           r[free] = t;
           return r;
         };
@@ -8615,7 +10118,7 @@ function mountBir(cfg) {
       ctx.fillStyle = "#8dffc4";
       ctx.fillText(text, x, y);
     };
-    for (const m of [...measurements.filter(near), ...pending && pending.plane === p ? [pending] : []]) {
+    for (const m of [...measurements.filter(near), ...pending2 && pending2.plane === p ? [pending2] : []]) {
       const px = m.pts.map((r) => toPx(p, r, w, h));
       ctx.strokeStyle = "#6ce0a8";
       ctx.fillStyle = "#6ce0a8";
@@ -8751,7 +10254,7 @@ function mountBir(cfg) {
   };
   const setTool = (t) => {
     tool = t;
-    pending = null;
+    pending2 = null;
     for (const [id, tl] of [
       ["tool-scroll", "scroll"],
       ["tool-window", "wl"],
@@ -8955,7 +10458,7 @@ function mountBir(cfg) {
     cfg.resetViews();
     cfg.wl.set(...cfg.wl.auto);
     measurements.length = 0;
-    pending = null;
+    pending2 = null;
     if (inverted) buttons.get("invert").click();
     cfg.redrawAll();
     redrawOverlays();
@@ -9004,10 +10507,10 @@ function mountBir(cfg) {
     let currentItem = null;
     for (const it of cfg.strip) {
       const item = document.createElement("div");
-      item.className = "item" + (it.current ? " current" : "");
+      item.className = "item" + (it.current ? " current" : "") + (it.disabled ? " disabled" : "");
       if (it.current) currentItem = item;
       item.dataset.uid = it.seriesUID;
-      item.title = it.lines.join(" \xB7 ") + (it.overlay ? " \u2014 click to show over the current images" : " \u2014 click to load");
+      item.title = it.lines.join(" \xB7 ") + (it.disabled ? "" : it.overlay ? " \u2014 click to show over the current images" : " \u2014 click to load") + (it.hint ? "\n" + it.hint : "");
       const img = document.createElement("img");
       img.alt = "";
       const loadThumb = () => it.thumb().then((b) => {
@@ -9024,10 +10527,17 @@ function mountBir(cfg) {
       const txt = document.createElement("span");
       txt.className = "txt";
       txt.textContent = (it.modality ? it.lines : it.lines.slice(1)).join(" \xB7 ");
-      cap.append(mod, txt);
+      cap.append(mod);
+      if (it.tag) {
+        const tag = document.createElement("span");
+        tag.className = "tag";
+        tag.textContent = it.tag;
+        cap.append(tag);
+      }
+      cap.append(txt);
       item.append(img, cap);
       item.addEventListener("click", () => {
-        if (!it.current) it.open();
+        if (!it.current && !it.disabled) it.open();
       });
       strip.appendChild(item);
     }
@@ -9181,14 +10691,14 @@ function mountBir(cfg) {
       }
       if (tool === "distance" || tool === "angle") {
         const ras = rasOfClick(p, u, v, w, h);
-        if (!pending || pending.plane !== p) {
-          pending = { kind: tool, plane: p, mm: cfg.offsetMm(p), pts: [ras] };
+        if (!pending2 || pending2.plane !== p) {
+          pending2 = { kind: tool, plane: p, mm: cfg.offsetMm(p), pts: [ras] };
         } else {
-          pending.pts.push(ras);
+          pending2.pts.push(ras);
           const needed = tool === "distance" ? 2 : 4;
-          if (pending.pts.length >= needed) {
-            measurements.push(pending);
-            pending = null;
+          if (pending2.pts.length >= needed) {
+            measurements.push(pending2);
+            pending2 = null;
           }
         }
         drawOverlay(p);
@@ -9224,180 +10734,6 @@ function mountBir(cfg) {
     }
   };
 }
-
-// render/demos/idc-share.ts
-function studyShareURL(src) {
-  const u = new URL(globalThis.location.origin + globalThis.location.pathname);
-  if (src.st) u.searchParams.set("StudyInstanceUIDs", src.st);
-  u.searchParams.set("series", src.c);
-  if (src.cb && src.cb !== "idc-open-data") u.searchParams.set("bucket", src.cb);
-  if (src.s) u.searchParams.set("seg", src.s);
-  if (src.sb && src.sb !== "idc-open-data") u.searchParams.set("segBucket", src.sb);
-  if (src.m && src.m !== "CT") u.searchParams.set("modality", src.m);
-  const pid = (src.sd.split("\xB7")[0] || "").trim();
-  if (pid && pid !== "IDC") u.searchParams.set("patient", pid);
-  if (src.col && src.col !== "IDC") u.searchParams.set("collection", src.col);
-  return u.toString();
-}
-var OVERLAY_CSS = "position:fixed;inset:0;z-index:2000;background:rgba(5,6,10,.85);display:flex;align-items:center;justify-content:center;";
-var CARD_CSS = "background:#11141d;border:1px solid #33507e;border-radius:10px;padding:20px 24px;width:600px;max-width:92vw;font:13px -apple-system,system-ui,sans-serif;color:#d6e2f2;";
-function shareStudy(src) {
-  if (document.getElementById("idc-share")) return;
-  const here = studyShareURL(src);
-  const portal = src.st && ohifViewerURL(src.st) || "";
-  const overlay = document.createElement("div");
-  overlay.id = "idc-share";
-  overlay.style.cssText = OVERLAY_CSS;
-  const esc = (s) => s.replace(/"/g, "&quot;");
-  const row = (label, url, hint) => `
-    <div style="margin:0 0 14px;">
-      <div style="color:#9fd0b3;font-weight:600;margin-bottom:4px;">${label}</div>
-      <div style="display:flex;gap:6px;">
-        <input readonly value="${esc(url)}" style="flex:1;font:12px ui-monospace,monospace;color:#d6e2f2;
-          background:#0b0e16;border:1px solid #33507e;border-radius:4px;padding:6px 8px;">
-        <button data-copy="${esc(url)}" style="font:600 12px -apple-system,system-ui,sans-serif;color:#d6e2f2;
-          background:#1b2740;border:1px solid #33507e;border-radius:4px;padding:6px 12px;cursor:pointer;">Copy</button>
-      </div>
-      <div style="color:#5a6b85;font-size:11px;margin-top:3px;">${hint}</div>
-    </div>`;
-  overlay.innerHTML = `
-    <div style="${CARD_CSS}">
-      <h3 style="margin:0 0 4px;color:#fff;">Share study</h3>
-      <p style="margin:0 0 16px;color:#9fb3d0;">${src.sd}${src.st ? " \xB7 " + src.st : ""}</p>
-      ${row("Open in SlicerLive (this viewer)", here, "Reopens this study in the SlicerLive BIR reader (OHIF-style + direct-S3 params).")}
-      ${portal ? row("Open in IDC OHIF portal", portal, "The canonical IDC viewer link for the same study.") : ""}
-      <div style="text-align:right;margin-top:6px;">
-        <button id="idc-share-close" style="font:600 12px -apple-system,system-ui,sans-serif;color:#9fb3d0;
-          background:none;border:none;cursor:pointer;padding:6px 4px;">Close</button>
-      </div>
-    </div>`;
-  document.body.appendChild(overlay);
-  const close = () => overlay.remove();
-  overlay.addEventListener("click", (e) => e.target === overlay && close());
-  overlay.querySelector("#idc-share-close").addEventListener("click", close);
-  for (const b of overlay.querySelectorAll("button[data-copy]")) {
-    b.addEventListener("click", async () => {
-      try {
-        await navigator.clipboard.writeText(b.dataset.copy);
-        b.textContent = "Copied \u2713";
-        setTimeout(() => b.textContent = "Copy", 1400);
-      } catch {
-        b.textContent = "Copy failed";
-      }
-    });
-  }
-}
-var DL_LANES = Math.max(2, Math.min(6, (navigator.hardwareConcurrency || 4) - 1));
-var safeName = (s) => s.replace(/[^A-Za-z0-9._-]+/g, "_").slice(0, 80) || "study";
-async function downloadStudy(src, seriesList, onProgress, opts) {
-  let root;
-  if (opts?.root) root = opts.root;
-  else {
-    const picker = globalThis.showDirectoryPicker;
-    if (!picker) throw new Error("File System Access API unavailable \u2014 cannot pick a download folder");
-    root = await picker({ mode: "readwrite", id: "slicerlive-idc-download" });
-  }
-  onProgress(0, 0, 0, "listing series\u2026");
-  const studyDir = await root.getDirectoryHandle(
-    safeName(`${src.col}_${(src.st || src.c).slice(-12)}`),
-    { create: true }
-  );
-  const tasks = [];
-  let total = 0, sn = 0;
-  for (const s of seriesList) {
-    onProgress(0, total, 0, `listing ${s.modality} ${s.seriesDescription || s.prefix.slice(0, 8) + "\u2026"}\u2026`);
-    let keys = await s3ListKeys(s.prefix, s.bucket);
-    if (!keys.length) continue;
-    if (opts?.maxFilesPerSeries) keys = keys.slice(0, opts.maxFilesPerSeries);
-    total += keys.length;
-    const dir = await studyDir.getDirectoryHandle(
-      safeName(`${s.seriesNumber || ++sn}_${s.modality}_${s.prefix.slice(0, 8)}`),
-      { create: true }
-    );
-    tasks.push({ dir, base: idcS3(s.bucket), keys });
-  }
-  if (!total) throw new Error("no DICOM objects found to download");
-  onProgress(0, total, 0, `downloading ${total} files (${DL_LANES} at a time)\u2026`);
-  let done = 0, bytes = 0;
-  const errors = [];
-  for (const task of tasks) {
-    let next = 0;
-    const lane = async () => {
-      while (next < task.keys.length) {
-        const key = task.keys[next++];
-        try {
-          const resp = await fetchRetry(task.base + key, {});
-          const buf = await resp.arrayBuffer();
-          const fname = safeName(key.split("/").pop() || `obj-${done}.dcm`);
-          const fh = await task.dir.getFileHandle(fname, { create: true });
-          const w = await fh.createWritable();
-          await w.write(buf);
-          await w.close();
-          bytes += buf.byteLength;
-        } catch (e) {
-          errors.push(`${key}: ${e.message}`);
-        }
-        done++;
-        if (done % 5 === 0 || done === total) onProgress(done, total, bytes, `${done}/${total} files`);
-      }
-    };
-    await Promise.all(Array.from({ length: DL_LANES }, lane));
-  }
-  const mb = (bytes / 1e6).toFixed(0);
-  onProgress(
-    done,
-    total,
-    bytes,
-    `saved ${done - errors.length}/${total} files (${mb} MB) to \u201C${root.name}/${studyDir.name}\u201D` + (errors.length ? ` \u2014 ${errors.length} failed` : "")
-  );
-  if (errors.length) console.warn("IDC download errors:", errors.slice(0, 10));
-}
-async function downloadStudyWithDialog(src, listAll) {
-  if (document.getElementById("idc-download")) return;
-  const overlay = document.createElement("div");
-  overlay.id = "idc-download";
-  overlay.style.cssText = OVERLAY_CSS;
-  overlay.innerHTML = `
-    <div style="${CARD_CSS.replace("width:600px", "width:560px")}">
-      <h3 style="margin:0 0 4px;color:#fff;">Downloading study</h3>
-      <p style="margin:0 0 6px;color:#9fb3d0;">${src.sd}${src.st ? " \xB7 " + src.st : ""}</p>
-      <p style="margin:0 0 14px;color:#5a6b85;font-size:11px;">${src.lic || "NCI Imaging Data Commons \u2014 open data"}</p>
-      <div style="height:8px;background:#0b0e16;border:1px solid #1b2740;border-radius:5px;overflow:hidden;">
-        <div id="idc-dl-bar" style="height:100%;width:0%;background:#2b6cb0;transition:width .2s;"></div>
-      </div>
-      <p id="idc-dl-note" style="margin:10px 0 0;color:#9fb3d0;font-variant-numeric:tabular-nums;">starting\u2026</p>
-      <div style="text-align:right;margin-top:12px;">
-        <button id="idc-dl-close" style="font:600 12px -apple-system,system-ui,sans-serif;color:#9fb3d0;
-          background:none;border:none;cursor:pointer;padding:6px 4px;">Close</button>
-      </div>
-    </div>`;
-  document.body.appendChild(overlay);
-  const bar = overlay.querySelector("#idc-dl-bar");
-  const note = overlay.querySelector("#idc-dl-note");
-  const closeBtn = overlay.querySelector("#idc-dl-close");
-  closeBtn.addEventListener("click", () => overlay.remove());
-  try {
-    const loaded = [{ prefix: src.c, bucket: src.cb, modality: src.m }];
-    if (src.s) loaded.push({ prefix: src.s, bucket: src.sb || "idc-open-data", modality: "SEG" });
-    const seriesList = listAll ? await listAll().catch(() => loaded) : loaded;
-    await downloadStudy(src, seriesList.length ? seriesList : loaded, (done, total, bytes, msg) => {
-      bar.style.width = (total ? 100 * done / total : 0).toFixed(1) + "%";
-      note.textContent = total ? `${done.toLocaleString("en-US")} / ${total.toLocaleString("en-US")} files \xB7 ${(bytes / 1e6).toFixed(0)} MB \u2014 ${msg}` : msg;
-    });
-    bar.style.width = "100%";
-    closeBtn.textContent = "Done";
-  } catch (err) {
-    note.textContent = "download failed: " + err.message;
-    note.style.color = "#ff6b74";
-    closeBtn.textContent = "Close";
-  }
-}
-globalThis.__slicerLiveIdc = {
-  studyShareURL,
-  shareStudy,
-  downloadStudy,
-  downloadStudyWithDialog
-};
 
 // render/scene-volume.ts
 function interpTF(tf, s, comps) {
@@ -9569,18 +10905,19 @@ function openVrPresetMenu(opts) {
   overlay.addEventListener("click", (e) => {
     if (e.target === overlay) close();
   });
-  const esc = (e) => {
+  const esc2 = (e) => {
     if (e.key === "Escape") {
       close();
-      document.removeEventListener("keydown", esc, true);
+      document.removeEventListener("keydown", esc2, true);
     }
   };
-  document.addEventListener("keydown", esc, true);
+  document.addEventListener("keydown", esc2, true);
   document.body.appendChild(overlay);
 }
 
 // render/demos/bir-browser.ts
 var P = new URLSearchParams(location.search);
+var gcp = { raw: null, store: null, segs: [] };
 var KITS_DEFAULT = {
   c: "e3e86cde-da96-44b0-9e3b-b0b7bdd5a675",
   cb: "idc-open-data",
@@ -9594,7 +10931,7 @@ var KITS_DEFAULT = {
 };
 var IDC_API_BASE = globalThis.__IDC_API_BASE || P.get("apiBase") || "https://api.imaging.datacommons.cancer.gov/v3";
 var splitList = (v) => (v ?? "").split(",").map((x) => x.trim()).filter(Boolean);
-var UID_RE = /^[0-9a-fA-F.-]{1,64}$/;
+var UID_RE2 = /^[0-9a-fA-F.-]{1,64}$/;
 var MEMO_V = "idc-rad:v6";
 var SLIM_COLS = [
   "StudyInstanceUID",
@@ -9664,7 +11001,7 @@ function geometryOf(row) {
   return { origin, iop, spacing: sliceMm, dims: [nx, ny, nz], ijkToRAS };
 }
 async function idcSql(sql, values = []) {
-  for (const v of values) if (!UID_RE.test(v)) throw new Error(`not a DICOM UID: ${v}`);
+  for (const v of values) if (!UID_RE2.test(v)) throw new Error(`not a DICOM UID: ${v}`);
   const resp = await fetch(`${IDC_API_BASE}/sql`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -9736,18 +11073,38 @@ async function resolveSource(onStatus) {
       geom: await geometryForUuid(series)
     };
   }
+  takeUrlToken();
+  gcp = readStoreParam(P);
   const studyUIDs = [...splitList(P.get("StudyInstanceUIDs")), ...splitList(P.get("studyUID"))];
+  if (!studyUIDs.length && gcp.store?.study) studyUIDs.push(gcp.store.study);
   if (studyUIDs.length) {
     const want = [
       ...splitList(P.get("SeriesInstanceUIDs")),
       ...splitList(P.get("initialSeriesInstanceUID")),
       ...splitList(P.get("seriesUID"))
     ];
+    if (!want.length && gcp.store?.series) want.push(gcp.store.series);
+    if (gcp.store) {
+      const rows = readStudyRows(studyUIDs[0], onStatus);
+      rows.catch(() => {
+      });
+      gcp = await connectGcp(gcp, studyUIDs[0], onStatus);
+      const inStudy = await rows;
+      const pick = chooseSeg(gcp.segs, want, {
+        images: new Set(inStudy.filter((r) => IMG.has(String(r.Modality).toUpperCase())).map((r) => String(r.SeriesInstanceUID))),
+        segs: new Set(inStudy.filter((r) => String(r.Modality).toUpperCase() === "SEG").map((r) => String(r.SeriesInstanceUID)))
+      });
+      if (pick) {
+        const src = await resolveFromIndex(studyUIDs[0], pick.image ? [pick.image] : [], onStatus);
+        return { ...src, s: void 0, sb: void 0, sgid: pick.seg.seriesUID, gseg: pick.seg };
+      }
+    }
     return await resolveFromIndex(studyUIDs[0], want, onStatus);
   }
   onStatus("looking the demo case up in the IDC index\u2026");
   return { ...KITS_DEFAULT, geom: await geometryForUuid(KITS_DEFAULT.c) };
 }
+var IMG = /* @__PURE__ */ new Set(["CT", "MR", "PT", "PET", "NM", "US"]);
 async function resolveFromIndex(studyUID, wantSeries, onStatus) {
   const memoKey = `${MEMO_V}:${studyUID}:${wantSeries.join(",")}`;
   try {
@@ -9764,7 +11121,6 @@ async function resolveFromIndex(studyUID, wantSeries, onStatus) {
   }
   const inStudy = await readStudyRows(studyUID, onStatus);
   const want = new Set(wantSeries);
-  const IMG = /* @__PURE__ */ new Set(["CT", "MR", "PT", "PET", "NM", "US"]);
   const imgs = inStudy.filter((r) => IMG.has(String(r.Modality).toUpperCase()));
   const segs = inStudy.filter((r) => String(r.Modality).toUpperCase() === "SEG");
   const bySize = (a, b) => Number(b.instanceCount) - Number(a.instanceCount);
@@ -9893,7 +11249,12 @@ async function main() {
   };
   status("contacting the NCI Imaging Data Commons\u2026");
   const source = await resolveSource(setLoad);
+  let gsegSay = null;
+  const gsegBytes = source.gseg && gcp.store ? fetchSegInstance(gcp.store, source.st, source.gseg, fetchFor(gcp.store), (p) => gsegSay?.(p)) : null;
+  gsegBytes?.catch(() => {
+  });
   const streaming = !!source.geom;
+  let volumeLoading = streaming;
   mosaic = createMosaic(document.getElementById("viewer"), { strip: streaming });
   _mosaic = mosaic;
   mosaic.status("contacting the NCI Imaging Data Commons\u2026");
@@ -10161,18 +11522,32 @@ async function main() {
     return sliceToThumb({ vol: mid, dims: [w, h, 1], win, lev });
   };
   let segSwapping = false;
-  const showSegmentation = async (segUuid, bucket, seriesUID, label) => {
+  const showSegmentation = async (seriesUID, label, from) => {
     if (segSwapping) return;
     segSwapping = true;
+    const say = (m) => {
+      if (!volumeLoading) status(m);
+    };
+    const onProgress = (p) => say(`${label}: ${p.msg}${p.frac ? ` \u2014 ${Math.round(p.frac * 100)}%` : ""}`);
+    const grid = { dims: sc.dims, ijkToRAS: sc.ijkToRAS };
     try {
-      status(`loading ${label}\u2026`);
-      const sg = await loadSegmentation(segUuid, bucket, { dims: sc.dims, ijkToRAS: sc.ijkToRAS }, {
-        onProgress: (p) => status(`${label}: ${p.msg}${p.frac ? ` \u2014 ${Math.round(p.frac * 100)}%` : ""}`)
-      });
-      if (!sg) throw new Error("no DICOM under that segmentation series");
+      say(`loading ${label}\u2026`);
+      let sg;
+      if ("gseg" in from) {
+        gsegSay = onProgress;
+        const buf = await (from.bytes ?? fetchSegInstance(gcp.store, source.st, from.gseg, fetchFor(gcp.store), onProgress));
+        sg = await loadSegmentationFromBuffer(buf, grid, { onProgress });
+        if (!sg) throw new Error("the segmentation decoded to nothing");
+        source.gseg = from.gseg;
+        source.s = source.sb = void 0;
+      } else {
+        sg = await loadSegmentation(from.s, from.sb, grid, { onProgress });
+        if (!sg) throw new Error("no DICOM under that segmentation series");
+        source.s = from.s;
+        source.sb = from.sb;
+        source.gseg = void 0;
+      }
       shownSeg = sg;
-      source.s = segUuid;
-      source.sb = bucket;
       source.sgid = seriesUID;
       sc.attachSegmentation(sg);
       segAttached = true;
@@ -10185,11 +11560,28 @@ async function main() {
       const u = new URL(location.href);
       if (source.st) u.searchParams.set("StudyInstanceUIDs", source.st);
       u.searchParams.set("SeriesInstanceUIDs", [source.sid, seriesUID].filter(Boolean).join(","));
+      u.searchParams.delete("initialSeriesInstanceUID");
+      u.searchParams.delete("seriesUID");
       history.replaceState(null, "", u.toString());
-      status(READY);
+      if (!volumeLoading) status(READY);
+      if ("gseg" in from && from.gseg.instances > 1) {
+        storeNotice(`${label} has ${from.gseg.instances} instances; only the first is shown.`, true);
+      }
     } catch (e) {
-      status(`Couldn't load ${label}: ${e.message}`, true);
-      setTimeout(() => status(READY), 6e3);
+      const msg = e.message;
+      if ("gseg" in from) {
+        storeNotice(
+          `Couldn't load ${label} from ${gcp.store?.kind === "dicomweb" ? "the DICOMweb store" : "the Google Cloud store"}: ${msg}`,
+          true,
+          e instanceof AuthError ? { label: "Sign in", run: () => openDataSources(gcp) } : void 0
+        );
+        if (!volumeLoading) status(READY);
+      } else {
+        status(`Couldn't load ${label}: ${msg}`, true);
+        setTimeout(() => {
+          if (!volumeLoading) status(READY);
+        }, 6e3);
+      }
     } finally {
       segSwapping = false;
     }
@@ -10201,6 +11593,11 @@ async function main() {
     for (const k of ["series", "seg", "bucket", "segBucket", "modality", "initialSeriesInstanceUID", "seriesUID"]) u.searchParams.delete(k);
     location.href = u.toString();
   };
+  const withStore = () => ({
+    ...source,
+    gcp: gcp.store ? gcpParamValue(gcp.store) : void 0,
+    storeParam: gcp.store ? storeParamName(gcp.store) : void 0
+  });
   let seriesStrip;
   if (source.st) {
     try {
@@ -10239,13 +11636,34 @@ async function main() {
           // A segmentation is an OVERLAY on what is already loaded, not a new thing to open:
           // swapping it in place is the difference between one object and the whole series.
           open: () => mod === "SEG" && r.crdc_series_uuid ? showSegmentation(
-            String(r.crdc_series_uuid),
-            String(r.aws_bucket),
             String(r.SeriesInstanceUID),
-            desc || "segmentation"
+            desc || "segmentation",
+            { s: String(r.crdc_series_uuid), sb: String(r.aws_bucket) }
           ) : navigateToSeries(String(r.SeriesInstanceUID))
         };
       });
+      if (gcp.store) {
+        const store = gcp.store;
+        const imgs = new Set(rows.filter((r) => IMG.has(String(r.Modality).toUpperCase())).map((r) => String(r.SeriesInstanceUID)));
+        const gcpRows = stripSegs(gcp.segs, new Set(rows.map((r) => String(r.SeriesInstanceUID)))).map((g) => {
+          const act = segAction(g, source.sid, imgs);
+          const label = g.description || "segmentation";
+          return {
+            seriesUID: g.seriesUID,
+            modality: "SEG",
+            overlay: true,
+            tag: store.kind === "dicomweb" ? "WEB" : "GCP",
+            hint: (store.kind === "dicomweb" ? `DICOMweb: ${store.root}` : `Google Cloud: ${store.path}`) + (act.kind === "none" ? `
+${act.why}` : ""),
+            lines: [...g.description ? [g.description] : [], `${g.instances} inst`],
+            current: false,
+            disabled: act.kind === "none",
+            thumb: () => Promise.resolve(null),
+            open: () => act.kind === "swap" ? showSegmentation(g.seriesUID, label, { gseg: g }) : act.kind === "navigate" ? navigateToSeries(`${act.image},${g.seriesUID}`) : void 0
+          };
+        });
+        seriesStrip = [...gcpRows, ...seriesStrip];
+      }
     } catch {
     }
   }
@@ -10293,13 +11711,19 @@ async function main() {
         id: "idc-share",
         icon: "share",
         title: "Share \u2014 copy a link that reopens this study here (or in the IDC OHIF portal)",
-        run: () => shareStudy(source)
+        run: () => shareStudy(withStore())
       },
       {
         id: "idc-download",
         icon: "download",
         title: "Download this study's DICOM to a local folder (streamed, parallel)",
-        run: () => downloadStudyWithDialog(source, listAllStudySeries)
+        run: () => downloadStudyWithDialog(withStore(), listAllStudySeries)
+      },
+      {
+        id: "gcp-sources",
+        icon: "cloud",
+        title: "Data sources \u2014 add segmentations from a Google Cloud or public DICOMweb store",
+        run: () => openDataSources(gcp)
       }
     ]
   });
@@ -10326,13 +11750,13 @@ async function main() {
       overlap: sc.segOverlap,
       segments: sc.segments.map((x) => ({ num: x.num, name: x.name, voxels: x.voxels }))
     }),
-    segCentroid: (num) => {
+    segCentroid: (num2) => {
       const stack2 = [shownSeg?.lab, ...shownSeg?.extra ?? []].filter(Boolean);
       const [nx, ny] = sc.dims;
       let n = 0, si = 0, sj = 0, sk = 0;
       for (const lay of stack2) {
         for (let o = 0; o < lay.length; o++) {
-          if (lay[o] !== num) continue;
+          if (lay[o] !== num2) continue;
           const k2 = o / (nx * ny) | 0, j2 = (o - k2 * nx * ny) / nx | 0, i2 = o - k2 * nx * ny - j2 * nx;
           si += i2;
           sj += j2;
@@ -10615,9 +12039,13 @@ async function main() {
     anchor: cv.threeD.parentElement ?? void 0,
     segments: {
       list: () => sc.segments.map((s) => ({ num: s.num, name: s.name, color: s.color })),
-      get: (num) => sc.segmentOpacity(num),
-      set: (num, o) => {
-        sc.setSegmentOpacity(num, o);
+      get: (num2) => sc.segmentOpacity(num2),
+      set: (num2, o) => {
+        sc.setSegmentOpacity(num2, o);
+        drawAll();
+      },
+      setMany: (entries) => {
+        sc.setSegmentOpacities(entries);
         drawAll();
       },
       enabled: () => sc.hasSeg,
@@ -10627,7 +12055,7 @@ async function main() {
       // region belongs to two segments rather than inferring one odd-coloured one.
       note: () => {
         if (stack) {
-          return res.seg || source.s ? "\u26A0 Segmentation hidden \u2014 this series is a stack of images, not a volume, so a segmentation drawn on the slice positions cannot be registered to it." : null;
+          return res.seg || source.s || source.gseg ? "\u26A0 Segmentation hidden \u2014 this series is a stack of images, not a volume, so a segmentation drawn on the slice positions cannot be registered to it." : null;
         }
         const ov = sc.segOverlap;
         if (!ov) return null;
@@ -10642,19 +12070,22 @@ async function main() {
   buildAnnotations();
   applyAnn();
   applySegOverlay();
-  if (source.s) {
+  if (source.s || source.gseg) {
     if (source.sgid) bir.markOverlay(source.sgid);
   }
   if (geomCheck && (geomCheck.stack || geomCheck.notes.length)) {
-    geometryNotice(geomCheck, !!(res.seg || source.s));
+    geometryNotice(geomCheck, !!(res.seg || source.s || source.gseg));
   }
   const info = document.getElementById("info");
   if (info) info.textContent = `${source.sd} \xB7 ${res.ct.modality} ${sc.dims.join("\xD7")} \xB7 ${source.lic}`;
   resize();
   const READY = stack ? `${source.sd} \u2014 image stack: scroll to page images, pick a tool from the toolbar` : `${source.sd} \u2014 scroll to page slices, pick a tool from the toolbar, drag 3D to orbit`;
+  noticeForState(gcp, () => openDataSources(gcp));
+  const gsegShown = source.gseg && !stack ? showSegmentation(source.gseg.seriesUID, source.gseg.description || "segmentation", { gseg: source.gseg, bytes: gsegBytes }) : null;
   if (!streaming) {
     await mosaic.done();
-    status(READY);
+    if (gsegShown) await gsegShown;
+    else status(READY);
     return;
   }
   let dirty = false;
@@ -10681,6 +12112,7 @@ async function main() {
     setWL(firstSlice.win, firstSlice.lev);
   }
   await loadDone;
+  volumeLoading = false;
   if (!streamStats.placed) throw new Error("no image slices could be placed in the volume");
   let unfilled = 0;
   if (filledPlanes) {

@@ -554,7 +554,7 @@ var SliceRenderer = class {
     if (!bg && !fg) {
       this.lutTex = void 0;
       this.u[35] = 0;
-      this.u[58] = 0;
+      this.u[74] = 0;
       if (this.scalarTex) this.rebind();
       return;
     }
@@ -3096,18 +3096,19 @@ fn sample_field_seg${s}(wp : vec3<f32>, rd : vec3<f32>) -> vec4<f32> {
 var INIT_WGSL = (
   /* wgsl */
   `
-struct U { dims : vec4<u32> };
+struct U { dims : vec4<u32>, lo : vec4<u32> };   // lo = dispatch origin, so a paint stroke re-bakes only the box it touched
 @group(0) @binding(0) var t_label : texture_3d<u32>;
 @group(0) @binding(1) var t_out : texture_storage_3d<rgba16float, write>;
 @group(0) @binding(2) var<uniform> u_pal : array<vec4<f32>, 256>;
 @group(0) @binding(3) var<uniform> u : U;
 @compute @workgroup_size(4, 4, 4)
 fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
-  if (any(gid >= u.dims.xyz)) { return; }
-  let label = textureLoad(t_label, vec3<i32>(gid), 0).r;
+  let g = gid + u.lo.xyz;
+  if (any(g >= u.dims.xyz)) { return; }
+  let label = textureLoad(t_label, vec3<i32>(g), 0).r;
   let pal = u_pal[label & 255u];
   let present = select(0.0, 1.0, label != 0u);
-  textureStore(t_out, vec3<i32>(gid), vec4<f32>(pal.rgb, present * pal.a));
+  textureStore(t_out, vec3<i32>(g), vec4<f32>(pal.rgb, present * pal.a));
 }`
 );
 var BLUR_WGSL = (
@@ -3137,6 +3138,8 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
   textureStore(t_out, c, vec4<f32>(center.rgb, asum));
 }`
 );
+var BLUR_W_OFFSET = 32;
+var BLUR_U_SIZE = BLUR_W_OFFSET + 64;
 function gaussHalfKernel(sigma) {
   const radius = Math.max(1, Math.min(15, Math.ceil(3 * sigma)));
   const raw = new Float32Array(radius + 1);
@@ -3160,8 +3163,8 @@ function bakeColorizeRGBA(dev, labelmap, dims, palette, sigmaVoxels = 1.5) {
   const palData = new Float32Array(256 * 4);
   palData.set(palette.subarray(0, Math.min(palette.length, 256 * 4)));
   dev.queue.writeBuffer(palBuf, 0, palData);
-  const dimsBuf = dev.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-  dev.queue.writeBuffer(dimsBuf, 0, new Uint32Array([dx, dy, dz, 0]));
+  const dimsBuf = dev.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  dev.queue.writeBuffer(dimsBuf, 0, new Uint32Array([dx, dy, dz, 0, 0, 0, 0, 0]));
   const gx = Math.ceil(dx / 4), gy = Math.ceil(dy / 4), gz = Math.ceil(dz / 4);
   const initPipe = dev.createComputePipeline({ layout: "auto", compute: { module: dev.createShaderModule({ code: INIT_WGSL }), entryPoint: "main" } });
   const initBind = dev.createBindGroup({ layout: initPipe.getBindGroupLayout(0), entries: [
@@ -3188,9 +3191,9 @@ function bakeColorizeRGBA(dev, labelmap, dims, palette, sigmaVoxels = 1.5) {
   const blurPipe = dev.createComputePipeline({ layout: "auto", compute: { module: dev.createShaderModule({ code: BLUR_WGSL }), entryPoint: "main" } });
   const passes = [[texA, texB, 0], [texB, texA, 1], [texA, texB, 2]];
   for (const [src, dst, axis] of passes) {
-    const ub = dev.createBuffer({ size: 16 + 16 + 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    const ub = dev.createBuffer({ size: BLUR_U_SIZE, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     dev.queue.writeBuffer(ub, 0, new Uint32Array([dx, dy, dz, 0, axis, radius, 0, 0]));
-    dev.queue.writeBuffer(ub, 32, w);
+    dev.queue.writeBuffer(ub, BLUR_W_OFFSET, w);
     const b = dev.createBindGroup({ layout: blurPipe.getBindGroupLayout(0), entries: [
       { binding: 0, resource: src.createView() },
       { binding: 1, resource: dst.createView() },
@@ -3226,8 +3229,8 @@ var ColorizeBaker = class {
       this.ownsLabel = true;
     }
     this.palBuf = dev.createBuffer({ size: 256 * 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-    this.dimsBuf = dev.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-    dev.queue.writeBuffer(this.dimsBuf, 0, new Uint32Array([dx, dy, dz, 0]));
+    this.dimsBuf = dev.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    dev.queue.writeBuffer(this.dimsBuf, 0, new Uint32Array([dx, dy, dz, 0, 0, 0, 0, 0]));
     this.initPipe = dev.createComputePipeline({ layout: "auto", compute: { module: dev.createShaderModule({ code: INIT_WGSL }), entryPoint: "main" } });
     this.blurPipe = dev.createComputePipeline({ layout: "auto", compute: { module: dev.createShaderModule({ code: BLUR_WGSL }), entryPoint: "main" } });
     this.g = [Math.ceil(dx / 4), Math.ceil(dy / 4), Math.ceil(dz / 4)];
@@ -3250,20 +3253,67 @@ var ColorizeBaker = class {
     const [dx, dy] = this.dims;
     this.dev.queue.writeTexture({ texture: this.labelTex }, labelmap, { bytesPerRow: dx, rowsPerImage: dy }, this.dims);
   }
+  /** Re-upload only the voxel box `lo..hi` (inclusive) of an edited labelmap. A brush stamp touches a
+   *  few thousand voxels; re-uploading the whole labelmap for them is what made live paint wait for
+   *  the mouse button. Rows of a sub-box are not contiguous in the source, so they are repacked into
+   *  a tight staging buffer first - still orders of magnitude less traffic than the full volume. */
+  updateRegion(labelmap, lo, hi) {
+    if (!this.ownsLabel) throw new Error("ColorizeBaker.updateRegion: label texture is external");
+    const [dx, dy, dz] = this.dims;
+    const x0 = Math.max(0, lo[0] | 0), y0 = Math.max(0, lo[1] | 0), z0 = Math.max(0, lo[2] | 0);
+    const x1 = Math.min(dx - 1, hi[0] | 0), y1 = Math.min(dy - 1, hi[1] | 0), z1 = Math.min(dz - 1, hi[2] | 0);
+    if (x1 < x0 || y1 < y0 || z1 < z0) return;
+    const w = x1 - x0 + 1, h = y1 - y0 + 1, d = z1 - z0 + 1;
+    if (w === dx && h === dy && d === dz) {
+      this.updateLabelmap(labelmap);
+      return;
+    }
+    const box = new Uint8Array(w * h * d);
+    for (let k = 0; k < d; k++) {
+      const srcZ = (z0 + k) * dx * dy, dstZ = k * w * h;
+      for (let j = 0; j < h; j++) {
+        const src = srcZ + (y0 + j) * dx + x0;
+        box.set(labelmap.subarray(src, src + w), dstZ + j * w);
+      }
+    }
+    this.dev.queue.writeTexture({ texture: this.labelTex, origin: [x0, y0, z0] }, box, { bytesPerRow: w, rowsPerImage: h }, [w, h, d]);
+  }
   /** Allocate an output texture sized/typed for this baker's labelmap (caller owns it). */
   output() {
     return this.dev.createTexture({ size: this.dims, dimension: "3d", format: "rgba16float", usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING });
   }
   /** (Re)colorize into `out` with `palette` (256*4 f32: rgb + presence*opacity) and Gaussian
-   *  `sigmaVoxels` (0 = crisp, for the 2D slice overlay). In place — reuses everything resident. */
-  bakeInto(out, palette, sigmaVoxels = 1.5) {
-    const dev = this.dev, [gx, gy, gz] = this.g, [dx, dy, dz] = this.dims;
+   *  `sigmaVoxels` (0 = crisp, for the 2D slice overlay). In place — reuses everything resident.
+   *
+   *  `region` rewrites only that voxel box of `out`, leaving the rest as it stands — the live paint
+   *  path, where a brush stamp must not cost a pass over the whole volume. It applies to the CRISP
+   *  bake only, and is ignored when smoothing, because the separable blur ping-pongs THROUGH `out`:
+   *  the X pass would leave X-only-blurred alpha in the halo ring that the final Z pass does not
+   *  cover, and no choice of boxes avoids it with two textures (the box would have to grow by the
+   *  kernel radius in z and shrink by it in y at the same time). A region-accurate smooth bake needs
+   *  a third scratch volume, which is not worth 8 bytes per voxel here. */
+  bakeInto(out, palette, sigmaVoxels = 1.5, region) {
+    const dev = this.dev, [dx, dy, dz] = this.dims;
     const palData = new Float32Array(256 * 4);
     palData.set(palette.subarray(0, Math.min(palette.length, 256 * 4)));
     dev.queue.writeBuffer(this.palBuf, 0, palData);
     const enc = dev.createCommandEncoder();
     const smooth = sigmaVoxels > 0;
     if (smooth && !this.scratch) this.scratch = this.output();
+    const lo = [0, 0, 0];
+    let g = this.g;
+    if (region && !smooth) {
+      const dims = [dx, dy, dz];
+      const gg = [1, 1, 1];
+      for (let a = 0; a < 3; a++) {
+        const l = Math.max(0, Math.floor(region.lo[a])), h = Math.min(dims[a] - 1, Math.ceil(region.hi[a]));
+        if (h < l) return;
+        lo[a] = l;
+        gg[a] = Math.ceil((h - l + 1) / 4);
+      }
+      g = gg;
+    }
+    dev.queue.writeBuffer(this.dimsBuf, 0, new Uint32Array([dx, dy, dz, 0, lo[0], lo[1], lo[2], 0]));
     const initDst = smooth ? this.scratch : out;
     const initBind = dev.createBindGroup({ layout: this.initPipe.getBindGroupLayout(0), entries: [
       { binding: 0, resource: this.labelTex.createView() },
@@ -3275,7 +3325,7 @@ var ColorizeBaker = class {
       const p = enc.beginComputePass();
       p.setPipeline(this.initPipe);
       p.setBindGroup(0, initBind);
-      p.dispatchWorkgroups(gx, gy, gz);
+      p.dispatchWorkgroups(...g);
       p.end();
     }
     if (smooth) {
@@ -3283,9 +3333,9 @@ var ColorizeBaker = class {
       const { radius, w } = gaussHalfKernel(sigmaVoxels);
       const passes = [[s, out, 0], [out, s, 1], [s, out, 2]];
       for (const [src, dst, axis] of passes) {
-        const ub = dev.createBuffer({ size: 16 + 16 + 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+        const ub = dev.createBuffer({ size: BLUR_U_SIZE, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
         dev.queue.writeBuffer(ub, 0, new Uint32Array([dx, dy, dz, 0, axis, radius, 0, 0]));
-        dev.queue.writeBuffer(ub, 32, w);
+        dev.queue.writeBuffer(ub, BLUR_W_OFFSET, w);
         const b = dev.createBindGroup({ layout: this.blurPipe.getBindGroupLayout(0), entries: [
           { binding: 0, resource: src.createView() },
           { binding: 1, resource: dst.createView() },
@@ -3294,7 +3344,7 @@ var ColorizeBaker = class {
         const p = enc.beginComputePass();
         p.setPipeline(this.blurPipe);
         p.setBindGroup(0, b);
-        p.dispatchWorkgroups(gx, gy, gz);
+        p.dispatchWorkgroups(...this.g);
         p.end();
       }
     }
@@ -6168,6 +6218,14 @@ function modalityLUT(modality, maxAlpha = 0.42) {
   }
   return lut;
 }
+function hueColor(i) {
+  const h = i * 0.618033988749895 % 1, s = 0.62, v = 0.95;
+  const k = (n) => {
+    const x = (n + h * 6) % 6;
+    return v - v * s * Math.max(0, Math.min(1, Math.min(x, 4 - x)));
+  };
+  return [k(5), k(3), k(1)];
+}
 function buildSegrouletteScene(gpu, format, ct, seg, opts = {}) {
   const dev = gpu.device;
   const dims = ct.dims;
@@ -6201,31 +6259,246 @@ function buildSegrouletteScene(gpu, format, ct, seg, opts = {}) {
     }
     return out;
   };
+  const THUMB = 64;
+  const thumbs = /* @__PURE__ */ new Map();
+  let thumbsBuilt = false;
+  const buildThumbs = () => {
+    if (thumbsBuilt || !seg) return;
+    thumbsBuilt = true;
+    const stack = layersOf(seg);
+    const M = ct.ijkToRAS;
+    const SS = 4, HR = THUMB * SS;
+    const stride = Math.max(1, Math.round(Math.cbrt(dims[0] * dims[1] * dims[2] / 2e7)));
+    const at = (i, j, k) => {
+      const idx = (k * dims[1] + j) * dims[0] + i;
+      for (let l = stack.length - 1; l >= 0; l--) if (stack[l][idx]) return stack[l][idx];
+      return 0;
+    };
+    const bb = /* @__PURE__ */ new Map();
+    for (let k = 0; k < dims[2]; k += stride) for (let j = 0; j < dims[1]; j += stride) for (let i = 0; i < dims[0]; i += stride) {
+      const v = at(i, j, k);
+      if (!v) continue;
+      const R = M[0] * i + M[1] * j + M[2] * k + M[3];
+      const A = M[4] * i + M[5] * j + M[6] * k + M[7];
+      const S = M[8] * i + M[9] * j + M[10] * k + M[11];
+      let e = bb.get(v);
+      if (!e) {
+        e = { lo: [R, A, S], hi: [R, A, S] };
+        bb.set(v, e);
+        continue;
+      }
+      if (R < e.lo[0]) e.lo[0] = R;
+      if (R > e.hi[0]) e.hi[0] = R;
+      if (A < e.lo[1]) e.lo[1] = A;
+      if (A > e.hi[1]) e.hi[1] = A;
+      if (S < e.lo[2]) e.lo[2] = S;
+      if (S > e.hi[2]) e.hi[2] = S;
+    }
+    const sp0 = spacingFromIjkToRAS(ct.ijkToRAS);
+    const rasSpacing = (axis) => {
+      let best = 0, mag = -1;
+      for (let c = 0; c < 3; c++) {
+        const m = Math.abs(ct.ijkToRAS[axis * 4 + c]);
+        if (m > mag) {
+          mag = m;
+          best = c;
+        }
+      }
+      return sp0[best];
+    };
+    const spR = rasSpacing(0) * stride, spA = rasSpacing(1) * stride, spS = rasSpacing(2) * stride;
+    const blockMm = Math.max(spR, spA, spS);
+    const PAD = 4 * SS;
+    const fit = (wMm, hMm) => {
+      const sc = (HR - 2 * PAD) / Math.max(blockMm, wMm, hMm);
+      return { sc, ox: PAD + (HR - 2 * PAD - wMm * sc) / 2, oy: PAD + (HR - 2 * PAD - hMm * sc) / 2 };
+    };
+    const frames = /* @__PURE__ */ new Map();
+    const NO = -Infinity;
+    const depth = /* @__PURE__ */ new Map();
+    for (const [v, e] of bb) {
+      frames.set(v, { ap: fit(e.hi[0] - e.lo[0], e.hi[2] - e.lo[2]), lat: fit(e.hi[1] - e.lo[1], e.hi[2] - e.lo[2]) });
+      depth.set(v, { ap: new Float32Array(HR * HR).fill(NO), lat: new Float32Array(HR * HR).fill(NO) });
+    }
+    const splat = (buf, x, y, wRaw, hRaw, z) => {
+      const nw = Math.max(1, Math.min(HR, wRaw)), nh = Math.max(1, Math.min(HR, hRaw));
+      for (let dy = 0; dy < nh; dy++) {
+        const py = y + dy;
+        if (py < 0 || py >= HR) continue;
+        for (let dx = 0; dx < nw; dx++) {
+          const px = x + dx;
+          if (px < 0 || px >= HR) continue;
+          const o = py * HR + px;
+          if (z > buf[o]) buf[o] = z;
+        }
+      }
+    };
+    for (let k = 0; k < dims[2]; k += stride) for (let j = 0; j < dims[1]; j += stride) for (let i = 0; i < dims[0]; i += stride) {
+      const v = at(i, j, k);
+      if (!v) continue;
+      const f = frames.get(v), e = bb.get(v), d = depth.get(v);
+      if (!f || !e || !d) continue;
+      const R = M[0] * i + M[1] * j + M[2] * k + M[3];
+      const A = M[4] * i + M[5] * j + M[6] * k + M[7];
+      const S = M[8] * i + M[9] * j + M[10] * k + M[11];
+      splat(d.ap, Math.round(f.ap.ox + (e.hi[0] - R) * f.ap.sc), Math.round(f.ap.oy + (e.hi[2] - S) * f.ap.sc), Math.ceil(spR * f.ap.sc), Math.ceil(spS * f.ap.sc), A);
+      splat(d.lat, Math.round(f.lat.ox + (e.hi[1] - A) * f.lat.sc), Math.round(f.lat.oy + (e.hi[2] - S) * f.lat.sc), Math.ceil(spA * f.lat.sc), Math.ceil(spS * f.lat.sc), R);
+    }
+    const blurAxis = (src, r, horizontal) => {
+      if (r < 1) return src;
+      const out = new Float32Array(HR * HR);
+      for (let y = 0; y < HR; y++) for (let x = 0; x < HR; x++) {
+        const o = y * HR + x;
+        if (src[o] === NO) {
+          out[o] = NO;
+          continue;
+        }
+        let sum = 0, n = 0;
+        for (let t = -r; t <= r; t++) {
+          const px = horizontal ? x + t : x, py = horizontal ? y : y + t;
+          if (px < 0 || py < 0 || px >= HR || py >= HR) continue;
+          const z = src[py * HR + px];
+          if (z !== NO) {
+            sum += z;
+            n++;
+          }
+        }
+        out[o] = n ? sum / n : src[o];
+      }
+      return out;
+    };
+    const smooth = (src, rx, ry) => {
+      let d = src;
+      for (let pass = 0; pass < 2; pass++) {
+        d = blurAxis(d, rx, true);
+        d = blurAxis(d, ry, false);
+      }
+      return d;
+    };
+    const render = (dsrc, out, rgb, mmPerPx, rx, ry) => {
+      const d = smooth(dsrc, rx, ry);
+      const lum = rgb[0] * 0.3 + rgb[1] * 0.59 + rgb[2] * 0.11;
+      const SAT = 1.35;
+      const sr = Math.min(1, Math.max(0, lum + (rgb[0] - lum) * SAT));
+      const sg = Math.min(1, Math.max(0, lum + (rgb[1] - lum) * SAT));
+      const sb = Math.min(1, Math.max(0, lum + (rgb[2] - lum) * SAT));
+      const hi = new Float32Array(HR * HR * 4);
+      const get = (x, y) => x < 0 || y < 0 || x >= HR || y >= HR ? NO : d[y * HR + x];
+      const covered = (x, y) => get(x, y) !== NO;
+      const RIM_PX = Math.max(2, Math.round(SS * 0.75));
+      for (let y = 0; y < HR; y++) for (let x = 0; x < HR; x++) {
+        const o = y * HR + x;
+        if (d[o] === NO) continue;
+        const l = get(x - 1, y), r = get(x + 1, y), u = get(x, y - 1), dn = get(x, y + 1);
+        const dzdx = l !== NO && r !== NO ? (r - l) / 2 : r !== NO ? r - d[o] : l !== NO ? d[o] - l : 0;
+        const dzdy = u !== NO && dn !== NO ? (dn - u) / 2 : dn !== NO ? dn - d[o] : u !== NO ? d[o] - u : 0;
+        let nx = -dzdx / mmPerPx, ny = -dzdy / mmPerPx, nz = 1;
+        const inv = 1 / Math.hypot(nx, ny, nz);
+        nx *= inv;
+        ny *= inv;
+        nz *= inv;
+        const LX = -0.42, LY = -0.62, LZ = 0.66;
+        const lam = Math.max(0, nx * LX + ny * LY + nz * LZ);
+        const hx = LX, hy = LY, hz = LZ + 1, hl = 1 / Math.hypot(hx, hy, hz);
+        const spec = Math.pow(Math.max(0, (nx * hx + ny * hy + nz * hz) * hl), 26) * 0.85;
+        const fill = Math.max(0, nx * 0.55 + ny * 0.35 + nz * 0.42) * 0.22;
+        const rim = Math.pow(Math.max(0, nz), 0.5);
+        let k = (0.1 + 1.05 * Math.pow(lam, 0.78) + fill) * (0.2 + 0.8 * rim);
+        let edge = false;
+        for (let dy = -RIM_PX; dy <= RIM_PX && !edge; dy++) {
+          for (let dx = -RIM_PX; dx <= RIM_PX; dx++) {
+            if (dx * dx + dy * dy > RIM_PX * RIM_PX) continue;
+            if (!covered(x + dx, y + dy)) {
+              edge = true;
+              break;
+            }
+          }
+        }
+        if (edge) k *= 0.22;
+        const q = o * 4;
+        hi[q] = Math.min(1, sr * k + (edge ? 0 : spec));
+        hi[q + 1] = Math.min(1, sg * k + (edge ? 0 : spec));
+        hi[q + 2] = Math.min(1, sb * k + (edge ? 0 : spec));
+        hi[q + 3] = 1;
+      }
+      for (let y = 0; y < THUMB; y++) for (let x = 0; x < THUMB; x++) {
+        let r = 0, g = 0, b = 0, a = 0, n = 0;
+        for (let sy = 0; sy < SS; sy++) for (let sx = 0; sx < SS; sx++) {
+          const q = ((y * SS + sy) * HR + (x * SS + sx)) * 4;
+          a += hi[q + 3];
+          if (hi[q + 3] > 0) {
+            r += hi[q];
+            g += hi[q + 1];
+            b += hi[q + 2];
+            n++;
+          }
+        }
+        const o = (y * THUMB + x) * 4;
+        if (!n) {
+          out[o] = out[o + 1] = out[o + 2] = out[o + 3] = 0;
+          continue;
+        }
+        out[o] = Math.round(r / n * 255);
+        out[o + 1] = Math.round(g / n * 255);
+        out[o + 2] = Math.round(b / n * 255);
+        out[o + 3] = Math.round(a / (SS * SS) * 255);
+      }
+    };
+    for (const sg of segments) {
+      const d = depth.get(sg.num), f = frames.get(sg.num);
+      if (!d || !f) continue;
+      const t = { ap: new Uint8ClampedArray(THUMB * THUMB * 4), lat: new Uint8ClampedArray(THUMB * THUMB * 4) };
+      const rr = (mm, sc) => Math.max(1, Math.round(mm * sc * 0.5));
+      render(d.ap, t.ap, sg.color, 1 / f.ap.sc, rr(spR, f.ap.sc), rr(spS, f.ap.sc));
+      render(d.lat, t.lat, sg.color, 1 / f.lat.sc, rr(spA, f.lat.sc), rr(spS, f.lat.sc));
+      thumbs.set(sg.num, t);
+    }
+  };
+  const footprintCache = /* @__PURE__ */ new Map();
+  const rasToIjk = invert(transpose4(ct.ijkToRAS));
+  let stackFor = null;
+  const labelAtRas = (sg, ras) => {
+    const p = applyMat4(rasToIjk, ras);
+    const i = Math.round(p[0]), j = Math.round(p[1]), k = Math.round(p[2]);
+    if (i < 0 || j < 0 || k < 0 || i >= dims[0] || j >= dims[1] || k >= dims[2]) return 0;
+    const idx = (k * dims[1] + j) * dims[0] + i;
+    if (!stackFor || stackFor.sg !== sg) stackFor = { sg, layers: layersOf(sg) };
+    const stack = stackFor.layers;
+    for (let l = stack.length - 1; l >= 0; l--) if (stack[l][idx]) return stack[l][idx];
+    return 0;
+  };
+  const COVER_FRACTION = 0.5;
+  const GRID_FRACTION = 0.98;
   const segments = [];
   const palette = new Float32Array(256 * 4);
+  const defaultOpacity = /* @__PURE__ */ new Map();
   const enumerateSegments = (sg) => {
     segments.length = 0;
     palette.fill(0);
+    defaultOpacity.clear();
     const total = dims[0] * dims[1] * dims[2];
     const stack = layersOf(sg);
     const counts = new Uint32Array(256);
     for (const lay of stack) for (let i = 0; i < lay.length; i++) counts[lay[i]]++;
     for (const [num, r, g, b] of sg.colors) {
-      if (num === 0 || r === 0 && g === 0 && b === 0) continue;
+      if (num === 0) continue;
       const n = num < 256 ? counts[num] : 0;
-      if (!n || n > total * 0.6) continue;
+      if (!n) continue;
+      let rgb = [r, g, b];
+      if (r === 0 && g === 0 && b === 0) rgb = hueColor(segments.length);
       if (num < 256) {
-        palette[num * 4] = r;
-        palette[num * 4 + 1] = g;
-        palette[num * 4 + 2] = b;
+        palette[num * 4] = rgb[0];
+        palette[num * 4 + 1] = rgb[1];
+        palette[num * 4 + 2] = rgb[2];
         palette[num * 4 + 3] = 1;
       }
-      segments.push({ num, name: sg.names[num] ?? `Segment ${num}`, color: [r, g, b], voxels: n });
+      defaultOpacity.set(num, n > total * GRID_FRACTION ? 0 : n > total * COVER_FRACTION ? 0.35 : 1);
+      segments.push({ num, name: sg.names[num] ?? `Segment ${num}`, color: rgb, voxels: n });
     }
   };
   if (seg) enumerateSegments(seg);
   const segOpacity = /* @__PURE__ */ new Map();
-  const opacityOf = (num) => segOpacity.get(num) ?? 1;
+  const opacityOf = (num) => segOpacity.get(num) ?? defaultOpacity.get(num) ?? 1;
   const visPalette = () => {
     const p = palette.slice();
     for (const s of segments) if (s.num < 256) p[s.num * 4 + 3] = opacityOf(s.num);
@@ -6362,6 +6635,101 @@ function buildSegrouletteScene(gpu, format, ct, seg, opts = {}) {
     hasSeg,
     roi,
     segOverlap: seg?.overlap && seg.overlap.voxels > 0 ? seg.overlap : null,
+    segmentThumbnails(num) {
+      if (!seg) return null;
+      buildThumbs();
+      const t = thumbs.get(num);
+      return t ? { ap: t.ap, lat: t.lat, size: THUMB } : null;
+    },
+    segmentSliceFootprint(num, orient, throughRAS) {
+      if (!seg) return null;
+      const fixed = orient === "axial" ? 2 : orient === "coronal" ? 1 : 0;
+      const a = fixed === 0 ? 1 : 0, b = fixed === 2 ? 1 : 2;
+      const key = `${num}|${orient}|${throughRAS[fixed].toFixed(3)}`;
+      const cached = footprintCache.get(key);
+      if (cached !== void 0) return cached;
+      const sp = spacingFromIjkToRAS(ct.ijkToRAS);
+      const step = Math.max(0.3, Math.min(sp[0], sp[1], sp[2]));
+      const probe = [0, 0, 0];
+      probe[fixed] = throughRAS[fixed];
+      let n = 0, sa = 0, sb = 0;
+      let loA = Infinity, hiA = -Infinity, loB = Infinity, hiB = -Infinity;
+      for (let va = rasLo[a]; va <= rasHi[a]; va += step) {
+        probe[a] = va;
+        for (let vb = rasLo[b]; vb <= rasHi[b]; vb += step) {
+          probe[b] = vb;
+          if (labelAtRas(seg, probe) !== num) continue;
+          n++;
+          sa += va;
+          sb += vb;
+          if (va < loA) loA = va;
+          if (va > hiA) hiA = va;
+          if (vb < loB) loB = vb;
+          if (vb > hiB) hiB = vb;
+        }
+      }
+      let out = null;
+      if (n) {
+        const c = [0, 0, 0], lo = [0, 0, 0], hi = [0, 0, 0];
+        c[fixed] = lo[fixed] = hi[fixed] = throughRAS[fixed];
+        c[a] = sa / n;
+        c[b] = sb / n;
+        lo[a] = loA;
+        hi[a] = hiA;
+        lo[b] = loB;
+        hi[b] = hiB;
+        out = { centroid: c, lo, hi };
+      }
+      if (footprintCache.size > 256) footprintCache.clear();
+      footprintCache.set(key, out);
+      return out;
+    },
+    segmentAlongRay(origin, dir) {
+      if (!seg) return null;
+      const L = Math.hypot(dir[0], dir[1], dir[2]) || 1;
+      const d = [dir[0] / L, dir[1] / L, dir[2] / L];
+      let t0 = 0, t1 = Infinity;
+      for (let a = 0; a < 3; a++) {
+        if (Math.abs(d[a]) < 1e-9) {
+          if (origin[a] < rasLo[a] || origin[a] > rasHi[a]) return null;
+          continue;
+        }
+        const ta = (rasLo[a] - origin[a]) / d[a], tb = (rasHi[a] - origin[a]) / d[a];
+        t0 = Math.max(t0, Math.min(ta, tb));
+        t1 = Math.min(t1, Math.max(ta, tb));
+      }
+      if (t1 <= t0) return null;
+      const sp = spacingFromIjkToRAS(ct.ijkToRAS);
+      const step = Math.max(0.25, Math.min(sp[0], sp[1], sp[2]) * 0.5);
+      const visible = (num) => {
+        if (!num) return null;
+        const sgm = segments.find((x) => x.num === num);
+        return sgm && opacityOf(num) > 0 ? sgm : null;
+      };
+      const march = (tol) => {
+        for (let t = t0; t <= t1; t += step) {
+          const ras = [origin[0] + d[0] * t, origin[1] + d[1] * t, origin[2] + d[2] * t];
+          const sgm = visible(labelAtRas(seg, ras));
+          if (sgm) return { num: sgm.num, name: sgm.name, color: sgm.color, ras };
+          if (tol <= 0) continue;
+          for (let a = 0; a < 6; a++) {
+            const o2 = [ras[0], ras[1], ras[2]];
+            o2[a >> 1] += a & 1 ? tol : -tol;
+            const s2 = visible(labelAtRas(seg, o2));
+            if (s2) return { num: s2.num, name: s2.name, color: s2.color, ras: o2 };
+          }
+        }
+        return null;
+      };
+      return march(0) ?? march(Math.max(sp[0], sp[1], sp[2]) * 1.5);
+    },
+    segmentAt(ras) {
+      if (!seg) return null;
+      const num = labelAtRas(seg, ras);
+      if (!num) return null;
+      const s = segments.find((x) => x.num === num);
+      return s ? { num: s.num, name: s.name, color: s.color } : null;
+    },
     writeSlice(k, slice2) {
       volumeField.updateSlab(k, slice2);
     },
@@ -6375,6 +6743,9 @@ function buildSegrouletteScene(gpu, format, ct, seg, opts = {}) {
     },
     attachSegmentation(sg) {
       seg = sg;
+      thumbs.clear();
+      thumbsBuilt = false;
+      footprintCache.clear();
       enumerateSegments(sg);
       if (!segments.length) return;
       colorTex?.destroy();
@@ -6663,6 +7034,12 @@ function mountCrosshair(cfg) {
   state.onChange(redraw);
   let inFlight = false, queued = null;
   const pick3d = async (u, v) => {
+    const seg = cfg.pick3d?.(u, v);
+    if (seg) {
+      state.set(seg);
+      cfg.onJump(seg);
+      return;
+    }
     inFlight = true;
     const ras = await cfg.getScene().pick(u, v);
     inFlight = false;
@@ -7471,7 +7848,7 @@ function mountAdaptiveLoop(opts) {
   };
 }
 function mountAdaptive3d(opts) {
-  const budget = new BudgetController({ targetMs: opts.targetMs ?? 16 });
+  const budget = new BudgetController({ targetMs: opts.targetMs ?? 16, startPx: opts.startPx });
   const DBG = typeof location !== "undefined" && new URLSearchParams(location.search).has("perf");
   let dbgN = 0, dbgMoving = 0, dbgSettled = 0, dbgLast = 0;
   const dbgTick = (kind, ms, s, k = 1) => {
@@ -7750,6 +8127,47 @@ function seedCards(anchorsPx, sizes, standoff = DEFAULTS.standoff) {
     return { x: a.x + Math.cos(ang) * standoff, y: a.y + Math.sin(ang) * standoff, vx: 0, vy: 0, w: sizes[i].w, h: sizes[i].h };
   });
 }
+function segmentsCross(p1, p2, q1, q2) {
+  const d = (a, b, c) => Math.sign((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x));
+  const d1 = d(p1, p2, q1), d2 = d(p1, p2, q2), d3 = d(q1, q2, p1), d4 = d(q1, q2, p2);
+  return d1 !== d2 && d3 !== d4 && d1 !== 0 && d2 !== 0 && d3 !== 0 && d4 !== 0;
+}
+function uncrossLeaders(cards, anchorsPx, passes = 4) {
+  let swaps = 0;
+  for (let p = 0; p < passes; p++) {
+    let moved = 0;
+    for (let i = 0; i < cards.length; i++) {
+      for (let j = i + 1; j < cards.length; j++) {
+        if (!segmentsCross(anchorsPx[i], cards[i], anchorsPx[j], cards[j])) continue;
+        const a = cards[i], b = cards[j];
+        [a.x, b.x] = [b.x, a.x];
+        [a.y, b.y] = [b.y, a.y];
+        a.vx = a.vy = b.vx = b.vy = 0;
+        moved++;
+        swaps++;
+      }
+    }
+    if (!moved) break;
+  }
+  return swaps;
+}
+function settleLayout(cards, anchorsPx, viewport, opts = {}, maxIters = 600) {
+  const STEP = 1 / 60;
+  const run = (iters) => {
+    for (let i = 0; i < iters; i++) {
+      layoutStep(cards, anchorsPx, viewport, STEP, opts);
+      let ms = 0;
+      for (const c of cards) ms = Math.max(ms, Math.hypot(c.vx, c.vy));
+      if (ms < 1) return;
+    }
+  };
+  run(maxIters);
+  if (uncrossLeaders(cards, anchorsPx)) run(Math.floor(maxIters / 3));
+  for (const c of cards) {
+    c.vx = 0;
+    c.vy = 0;
+  }
+}
 function layoutStep(cards, anchorsPx, viewport, dtSec, opts = {}) {
   const o = { ...DEFAULTS, ...opts };
   const dt = Math.min(Math.max(dtSec, 0), 0.05);
@@ -7768,16 +8186,28 @@ function layoutStep(cards, anchorsPx, viewport, dtSec, opts = {}) {
     gy /= kos.length;
   }
   let slotArc = null;
-  let slotRX = 0, slotRY = 0;
-  if (o.boundary && n > 8) {
-    const bnd = o.boundary, bcx = (bnd.minX + bnd.maxX) / 2, bcy = (bnd.minY + bnd.maxY) / 2;
+  let slotRX = 0, slotRY = 0, slotOriginX = 0, slotOriginY = 0;
+  if (o.boundary && n > 1) {
+    const bnd = o.boundary;
+    const fc = o.fanCenter ?? { x: (bnd.minX + bnd.maxX) / 2, y: (bnd.minY + bnd.maxY) / 2 };
+    const bcx = fc.x, bcy = fc.y;
     slotRX = (bnd.maxX - bnd.minX) / 2 + o.ringGap;
     slotRY = (bnd.maxY - bnd.minY) / 2 + o.ringGap;
-    const P = 2 * (2 * slotRX + 2 * slotRY);
+    const boxCx = (bnd.minX + bnd.maxX) / 2, boxCy = (bnd.minY + bnd.maxY) / 2;
+    slotOriginX = boxCx;
+    slotOriginY = boxCy;
+    let P = 2 * (2 * slotRX + 2 * slotRY);
     const order = Array.from({ length: n }, (_, i) => i).sort((i, j) => Math.atan2(anchorsPx[i].y - bcy, anchorsPx[i].x - bcx) - Math.atan2(anchorsPx[j].y - bcy, anchorsPx[j].x - bcx));
     const foot = order.map((idx) => Math.max(cards[idx].w, cards[idx].h) + o.gap);
     let total = 0;
     for (const f of foot) total += f;
+    if (total > P && P > 0) {
+      const grow = total / P;
+      const maxRX = Math.max(slotRX, viewport.w / 2 - o.margin), maxRY = Math.max(slotRY, viewport.h / 2 - o.margin);
+      slotRX = Math.min(maxRX, slotRX * grow);
+      slotRY = Math.min(maxRY, slotRY * grow);
+      P = 2 * (2 * slotRX + 2 * slotRY);
+    }
     const extra = Math.max(0, P - total) / n;
     slotArc = new Float64Array(n);
     let acc = 0;
@@ -7822,8 +8252,8 @@ function layoutStep(cards, anchorsPx, viewport, dtSec, opts = {}) {
           nx = -1;
           ny = 0;
         }
-        tx = bcx + rx + nx * halfDiag;
-        ty = bcy + ry + ny * halfDiag;
+        tx = slotOriginX + rx + nx * halfDiag;
+        ty = slotOriginY + ry + ny * halfDiag;
       } else {
         let dirx = a.x - bcx, diry = a.y - bcy;
         let dl = Math.hypot(dirx, diry);
@@ -7989,6 +8419,26 @@ var BUTTONS = [
 ];
 var BLACK = [0, 0, 0, 1];
 var GREY = [0.32, 0.32, 0.36, 1];
+var THUMB_WGSL = (
+  /* wgsl */
+  `
+struct VP { size : vec4<f32> };
+@group(0) @binding(0) var<uniform> u : VP;
+@group(0) @binding(1) var tex : texture_2d<f32>;
+@group(0) @binding(2) var samp : sampler;
+struct TO { @builtin(position) pos : vec4<f32>, @location(0) uv : vec2<f32> };
+@vertex fn vs(@location(0) posPx : vec2<f32>, @location(1) uv : vec2<f32>) -> TO {
+  var o : TO;
+  o.pos = vec4<f32>(posPx.x / u.size.x * 2.0 - 1.0, 1.0 - posPx.y / u.size.y * 2.0, 0.0, 1.0);
+  o.uv = uv;
+  return o;
+}
+@fragment fn fs(i : TO) -> @location(0) vec4<f32> {
+  let c = textureSample(tex, samp, i.uv);
+  return vec4<f32>(c.rgb * c.a, c.a);   // premultiplied, matching the other two passes
+}
+`
+);
 var SHAPE_WGSL = (
   /* wgsl */
   `
@@ -8044,6 +8494,15 @@ var PREMUL_BLEND = {
   alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" }
 };
 var CardOverlay = class {
+  highlightId = null;
+  thumbPipe;
+  thumbBind;
+  thumbTex;
+  thumbSampler;
+  thumbPx = 0;
+  // chip edge in device px (0 = no card has silhouettes)
+  thumbBuf;
+  thumbCap = 0;
   dev;
   shapePipe;
   textPipe;
@@ -8117,6 +8576,17 @@ var CardOverlay = class {
       fragment: { module: textMod, entryPoint: "fs", targets: [{ format, blend: PREMUL_BLEND }] },
       primitive: { topology: "triangle-list" }
     });
+    const thumbMod = this.dev.createShaderModule({ code: THUMB_WGSL });
+    this.thumbPipe = this.dev.createRenderPipeline({
+      layout: "auto",
+      vertex: { module: thumbMod, entryPoint: "vs", buffers: [{ arrayStride: 16, attributes: [
+        { shaderLocation: 0, offset: 0, format: "float32x2" },
+        { shaderLocation: 1, offset: 8, format: "float32x2" }
+      ] }] },
+      fragment: { module: thumbMod, entryPoint: "fs", targets: [{ format, blend: PREMUL_BLEND }] },
+      primitive: { topology: "triangle-list" }
+    });
+    this.thumbSampler = sampler;
     this.shapeBind = this.dev.createBindGroup({ layout: this.shapePipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: this.vpBuf } }] });
     this.textBind = this.dev.createBindGroup({ layout: this.textPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: this.vpBuf } }, { binding: 1, resource: this.atlasTex.createView() }, { binding: 2, resource: sampler }] });
   }
@@ -8128,6 +8598,31 @@ var CardOverlay = class {
     const miniPx = Math.max(9 * dpr, Math.round(titlePx * 0.72)), miniSw = Math.round(miniPx);
     const miniPad = Math.round(pad * 0.55), miniGap = Math.round(gap * 0.7);
     const num = (n) => n.toLocaleString("en-US");
+    const withThumbs = specs.filter((sp) => sp.thumbs);
+    this.thumbPx = withThumbs.length ? Math.round(this.st.titlePx * dpr * 2.6) : 0;
+    if (withThumbs.length) {
+      const sz = withThumbs[0].thumbs.size, slots = withThumbs.length * 2;
+      const atlas = new Uint8Array(slots * sz * sz * 4);
+      withThumbs.forEach((sp, i) => {
+        for (const [c, buf] of [sp.thumbs.ap, sp.thumbs.lat].entries()) {
+          const col = (i * 2 + c) * sz;
+          for (let y = 0; y < sz; y++) {
+            atlas.set(buf.subarray(y * sz * 4, (y + 1) * sz * 4), (y * slots * sz + col) * 4);
+          }
+        }
+      });
+      this.thumbTex?.destroy();
+      this.thumbTex = this.dev.createTexture({ size: [slots * sz, sz], format: "rgba8unorm", usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+      this.dev.queue.writeTexture({ texture: this.thumbTex }, atlas, { bytesPerRow: slots * sz * 4, rowsPerImage: sz }, [slots * sz, sz]);
+      this.thumbBind = this.dev.createBindGroup({ layout: this.thumbPipe.getBindGroupLayout(0), entries: [
+        { binding: 0, resource: { buffer: this.vpBuf } },
+        { binding: 1, resource: this.thumbTex.createView() },
+        { binding: 2, resource: this.thumbSampler }
+      ] });
+    } else {
+      this.thumbBind = void 0;
+    }
+    let thumbSlot = 0;
     this.cards = specs.map((spec) => {
       const titleL = layoutText(this.font, spec.title, { pxSize: titlePx, maxWidthPx: maxT - sw - gap });
       const subL = spec.subtitle ? layoutText(this.font, spec.subtitle, { pxSize: bodyPx, maxWidthPx: maxT }) : null;
@@ -8140,7 +8635,11 @@ var CardOverlay = class {
         swatch: spec.swatch ? { x: pad, y: pad, w: sw, h: sw, color: [spec.swatch[0], spec.swatch[1], spec.swatch[2], 1] } : void 0
       };
       if (subL) head.runs.push({ quads: offset(subL.quads, pad, pad + row1H + gap), color: GREY });
-      const cw = Math.ceil(headContentW + pad * 2), ch = Math.ceil(headBottom + pad);
+      const tpx = spec.thumbs ? this.thumbPx : 0;
+      const thumbRow = spec.thumbs ? { x: pad, y: headBottom + gap, px: tpx, gap: Math.round(gap), slot: thumbSlot++ } : void 0;
+      const thumbW = thumbRow ? tpx * 2 + thumbRow.gap : 0;
+      const cw = Math.ceil(Math.max(headContentW, thumbW) + pad * 2);
+      const ch = Math.ceil((thumbRow ? thumbRow.y + tpx : headBottom) + pad);
       const nameL = layoutText(this.font, spec.title, { pxSize: miniPx, maxWidthPx: maxT });
       const mRow = Math.max(nameL.height, spec.swatch ? miniSw : 0);
       const mTitleX = miniPad + (spec.swatch ? miniSw + miniGap : 0);
@@ -8160,7 +8659,7 @@ var CardOverlay = class {
       const contentW = Math.max(headContentW, ...lineLs.map((l) => l.width), ...btnLabels.map((l) => l.width + btnInnerPad * 2));
       const ew = Math.ceil(contentW + pad * 2), btnW = ew - pad * 2;
       const extra = { runs: [], buttons: [] };
-      let y = headBottom + gap;
+      let y = (thumbRow ? thumbRow.y + tpx : headBottom) + gap;
       for (const l of lineLs) {
         extra.runs.push({ quads: offset(l.quads, pad, y), color: BLACK });
         y += l.height + gap * 0.6;
@@ -8172,11 +8671,11 @@ var CardOverlay = class {
         y += btnH + btnGap;
       }
       const eh = Math.ceil(y - btnGap + pad);
-      return { spec, cw, ch, ew, eh: Math.max(eh, ch), mw, mh, miniHead, head, extra, expanded: false };
+      return { spec, cw, ch, ew, eh: Math.max(eh, ch), mw, mh, miniHead, head, extra, thumbRow, expanded: false };
     });
     this.seeded = false;
   }
-  size(c) {
+  sizeOf(c) {
     if (c.expanded) return { w: c.ew, h: c.eh };
     if (this.compact) return { w: c.mw, h: c.mh };
     return { w: c.cw, h: c.ch };
@@ -8184,7 +8683,7 @@ var CardOverlay = class {
   hitTest(px, py) {
     for (let i = this.cards.length - 1; i >= 0; i--) {
       if (!this.lastVisible[i]) continue;
-      const b = this.bodies[i], c = this.cards[i], sz = this.size(c);
+      const b = this.bodies[i], c = this.cards[i], sz = this.sizeOf(c);
       if (px < b.x - sz.w / 2 || px > b.x + sz.w / 2 || py < b.y - sz.h / 2 || py > b.y + sz.h / 2) continue;
       if (c.expanded) {
         const lx = px - (b.x - sz.w / 2), ly = py - (b.y - sz.h / 2);
@@ -8201,6 +8700,17 @@ var CardOverlay = class {
   spec(index) {
     return this.cards[index]?.spec;
   }
+  /** Ring the card for this segment id in the accent colour (null = none). Used by the 3D probe to
+   *  point at a segment that ALREADY has a standing card, instead of stacking a duplicate on it. */
+  setHighlight(id) {
+    this.highlightId = id;
+  }
+  /** Is there a card for this id that was actually DRAWN last frame? The probe asks this before
+   *  adding its own: a card suppressed by the space budget is not an answer to "what is this",
+   *  so treating it as one would leave a hover naming nothing. */
+  hasId(id) {
+    return this.cards.some((c, i) => c.spec.id === id && this.lastVisible[i]);
+  }
   cardCenter(index) {
     const b = this.bodies[index];
     return b ? { x: b.x, y: b.y } : null;
@@ -8210,7 +8720,7 @@ var CardOverlay = class {
     if (!b || !c) return null;
     const bt = c.extra.buttons.find((x) => x.part === part);
     if (!bt) return null;
-    const sz = this.size(c);
+    const sz = this.sizeOf(c);
     return { x: b.x - sz.w / 2 + bt.x + bt.w / 2, y: b.y - sz.h / 2 + bt.y + bt.h / 2 };
   }
   /** Run the force layout for one frame WITHOUT drawing (the CardField path renders via the ray-march).
@@ -8220,15 +8730,19 @@ var CardOverlay = class {
     const anchors = this.cards.map((c) => camera.worldToDisplay(c.spec.anchorRAS, vp.w, vp.h));
     this.lastVisible = anchors.map((a) => a.depth > 0);
     const anchorsPx = anchors.map((a) => ({ x: a.x, y: a.y }));
-    const sizes = this.cards.map((c) => this.size(c));
+    const sizes = this.cards.map((c) => this.sizeOf(c));
+    let fresh = false;
     if (!this.seeded || this.bodies.length !== this.cards.length) {
       this.bodies = seedCards(anchorsPx, sizes);
       this.seeded = true;
+      fresh = true;
     } else for (let i = 0; i < this.bodies.length; i++) {
       this.bodies[i].w = sizes[i].w;
       this.bodies[i].h = sizes[i].h;
     }
-    layoutStep(this.bodies, anchorsPx, { w: vp.w, h: vp.h }, dtSec, { keepOuts, boundary: extra?.boundary, reserved: extra?.reserved, ringGap: extra?.ringGap });
+    const lo = { keepOuts, boundary: extra?.boundary, reserved: extra?.reserved, ringGap: extra?.ringGap, fanCenter: extra?.fanCenter };
+    if (fresh) settleLayout(this.bodies, anchorsPx, { w: vp.w, h: vp.h }, lo);
+    layoutStep(this.bodies, anchorsPx, { w: vp.w, h: vp.h }, dtSec, lo);
     return !this.settled();
   }
   /** Card body (screen centre + size) for index — for the CardField billboard. */
@@ -8251,10 +8765,12 @@ var CardOverlay = class {
     const anchors = this.cards.map((c) => camera.worldToDisplay(c.spec.anchorRAS, vp.w, vp.h));
     this.lastVisible = anchors.map((a, i) => a.depth > 0 && (shown ? shown[i] : true));
     const anchorsPx = anchors.map((a) => ({ x: a.x, y: a.y }));
-    const sizes = this.cards.map((c) => this.size(c));
+    const sizes = this.cards.map((c) => this.sizeOf(c));
+    let fresh = false;
     if (!this.seeded || this.bodies.length !== this.cards.length) {
       this.bodies = seedCards(anchorsPx, sizes);
       this.seeded = true;
+      fresh = true;
     } else for (let i = 0; i < this.bodies.length; i++) {
       this.bodies[i].w = sizes[i].w;
       this.bodies[i].h = sizes[i].h;
@@ -8264,13 +8780,21 @@ var CardOverlay = class {
     for (let i = 0; i < this.cards.length; i++) if (this.lastVisible[i]) active.push(i);
     const ab = active.map((i) => this.bodies[i]), aa = active.map((i) => anchorsPx[i]);
     const ako = keepOuts ? active.map((i) => keepOuts[i]) : void 0;
-    layoutStep(ab, aa, { w: vp.w, h: vp.h }, dtSec, { keepOuts: ako, boundary: extra?.boundary, reserved: extra?.reserved, ringGap: extra?.ringGap });
+    const lopts = { keepOuts: ako, boundary: extra?.boundary, reserved: extra?.reserved, ringGap: extra?.ringGap, fanCenter: extra?.fanCenter };
+    if (fresh) settleLayout(ab, aa, { w: vp.w, h: vp.h }, lopts);
+    layoutStep(ab, aa, { w: vp.w, h: vp.h }, dtSec, lopts);
     this.perf.layoutMs = performance.now() - _t0;
     let ms = 0;
     for (const b of ab) ms = Math.max(ms, Math.hypot(b.vx, b.vy));
     this.maxSpeed = ms;
     const _t1 = performance.now();
-    const shape = [], text = [];
+    const thumbSlots = this.cards.reduce((n, c) => n + (c.thumbRow ? 2 : 0), 0);
+    const shape = [], text = [], thumb = [];
+    const chip = (x, y, px, slot, slots) => {
+      const u0 = slot / slots, u1 = (slot + 1) / slots;
+      const x1 = x + px, y1 = y + px;
+      for (const [vx, vy, uu, vv] of [[x, y, u0, 0], [x1, y, u1, 0], [x1, y1, u1, 1], [x, y, u0, 0], [x1, y1, u1, 1], [x, y1, u0, 1]]) thumb.push(vx, vy, uu, vv);
+    };
     const rect = (cx, cy, hw, hh, radius, border, fill, brd) => {
       const x0 = cx - hw, x1 = cx + hw, y0 = cy - hh, y1 = cy + hh;
       for (const [px, py] of [[x0, y0], [x1, y0], [x1, y1], [x0, y0], [x1, y1], [x0, y1]]) shape.push(px, py, cx, cy, hw, hh, radius, border, 0, 0, ...fill, ...brd);
@@ -8291,12 +8815,15 @@ var CardOverlay = class {
     };
     for (let i = 0; i < this.cards.length; i++) {
       if (!this.lastVisible[i]) continue;
-      const c = this.cards[i], b = this.bodies[i], a = anchorsPx[i], sz = this.size(c);
+      const c = this.cards[i], b = this.bodies[i], a = anchorsPx[i], sz = this.sizeOf(c);
       const hw = sz.w / 2, hh = sz.h / 2, ox = b.x - hw, oy = b.y - hh;
+      const lit = this.highlightId != null && c.spec.id === this.highlightId;
+      const bCol = lit ? [0.13, 0.69, 0.94, 1] : this.st.borderRGBA;
+      const bPx = (lit ? this.st.borderPx * 2.6 : this.st.borderPx) * this.dpr;
       const edge = boxEdgeToward(b.x, b.y, hw, hh, a.x, a.y);
       line(edge.x, edge.y, a.x, a.y, this.st.leaderPx * this.dpr, this.st.leaderRGBA);
       if (this.compact && !c.expanded) {
-        rect(b.x, b.y, hw, hh, this.st.radiusPx * this.dpr, this.st.borderPx * this.dpr, this.st.glassRGBA, this.st.borderRGBA);
+        rect(b.x, b.y, hw, hh, this.st.radiusPx * this.dpr, bPx, this.st.glassRGBA, bCol);
         if (c.miniHead.swatch) {
           const w2 = c.miniHead.swatch;
           rect(ox + w2.x + w2.w / 2, oy + w2.y + w2.h / 2, w2.w / 2, w2.h / 2, 2 * this.dpr, 1.25 * this.dpr, w2.color, BLACK);
@@ -8304,12 +8831,19 @@ var CardOverlay = class {
         glyphs(c.miniHead.runs, ox, oy);
         continue;
       }
-      rect(b.x, b.y, hw, hh, this.st.radiusPx * this.dpr, this.st.borderPx * this.dpr, this.st.glassRGBA, this.st.borderRGBA);
+      rect(b.x, b.y, hw, hh, this.st.radiusPx * this.dpr, bPx, this.st.glassRGBA, bCol);
       if (c.head.swatch) {
         const w2 = c.head.swatch;
         rect(ox + w2.x + w2.w / 2, oy + w2.y + w2.h / 2, w2.w / 2, w2.h / 2, 2 * this.dpr, 1.5 * this.dpr, w2.color, BLACK);
       }
       glyphs(c.head.runs, ox, oy);
+      if (c.thumbRow) {
+        const t = c.thumbRow;
+        rect(ox + t.x + t.px / 2, oy + t.y + t.px / 2, t.px / 2, t.px / 2, 3 * this.dpr, 1 * this.dpr, [0, 0, 0, 0.05], [0, 0, 0, 0.18]);
+        rect(ox + t.x + t.px * 1.5 + t.gap, oy + t.y + t.px / 2, t.px / 2, t.px / 2, 3 * this.dpr, 1 * this.dpr, [0, 0, 0, 0.05], [0, 0, 0, 0.18]);
+        chip(ox + t.x, oy + t.y, t.px, t.slot * 2, thumbSlots);
+        chip(ox + t.x + t.px + t.gap, oy + t.y, t.px, t.slot * 2 + 1, thumbSlots);
+      }
       if (c.expanded) {
         for (const bt of c.extra.buttons) rect(ox + bt.x + bt.w / 2, oy + bt.y + bt.h / 2, bt.w / 2, bt.h / 2, 4 * this.dpr, 1 * this.dpr, this.st.buttonRGBA, BLACK);
         glyphs(c.extra.runs, ox, oy);
@@ -8324,6 +8858,9 @@ var CardOverlay = class {
     if (shapeArr.length) this.dev.queue.writeBuffer(this.shapeBuf, 0, shapeArr);
     this.textBuf = this.ensure(this.textBuf, textArr.byteLength, "text");
     if (textArr.length) this.dev.queue.writeBuffer(this.textBuf, 0, textArr);
+    const thumbArr = new Float32Array(thumb);
+    this.thumbBuf = this.ensure(this.thumbBuf, thumbArr.byteLength, "thumb");
+    if (thumbArr.length) this.dev.queue.writeBuffer(this.thumbBuf, 0, thumbArr);
     const enc = this.dev.createCommandEncoder();
     const pass = enc.beginRenderPass({ colorAttachments: [{ view, loadOp: "load", storeOp: "store" }] });
     if (shapeArr.length) {
@@ -8331,6 +8868,12 @@ var CardOverlay = class {
       pass.setBindGroup(0, this.shapeBind);
       pass.setVertexBuffer(0, this.shapeBuf);
       pass.draw(shapeArr.length / 18);
+    }
+    if (thumbArr.length && this.thumbBind) {
+      pass.setPipeline(this.thumbPipe);
+      pass.setBindGroup(0, this.thumbBind);
+      pass.setVertexBuffer(0, this.thumbBuf);
+      pass.draw(thumbArr.length / 4);
     }
     if (textArr.length) {
       pass.setPipeline(this.textPipe);
@@ -8344,24 +8887,26 @@ var CardOverlay = class {
   }
   ensure(buf, bytes, tag) {
     const need = Math.max(64, bytes);
-    if (buf && (tag === "shape" ? this.shapeCap : this.textCap) >= need) return buf;
+    const cap = tag === "shape" ? this.shapeCap : tag === "text" ? this.textCap : this.thumbCap;
+    if (buf && cap >= need) return buf;
     buf?.destroy();
     const nb = this.dev.createBuffer({ size: need, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
     if (tag === "shape") this.shapeCap = need;
-    else this.textCap = need;
+    else if (tag === "text") this.textCap = need;
+    else this.thumbCap = need;
     return nb;
   }
   /** Current card size (device px) for the given index. */
   cardSize(index) {
     const c = this.cards[index];
-    return c ? this.size(c) : null;
+    return c ? this.sizeOf(c) : null;
   }
   /** Bake ONE card's INK (border + swatch + buttons + text; NO glass fill) into an RGBA texture in
    *  card-local coordinates, for use as a CardField's front-face content. Glass transparent (a=0). */
   bakeCard(index, ss = 2) {
     const c = this.cards[index];
     if (!c) return null;
-    const sz = this.size(c), w = Math.max(2, Math.ceil(sz.w * ss)), h = Math.max(2, Math.ceil(sz.h * ss));
+    const sz = this.sizeOf(c), w = Math.max(2, Math.ceil(sz.w * ss)), h = Math.max(2, Math.ceil(sz.h * ss));
     const dpr = this.dpr;
     const tex = this.dev.createTexture({ size: [w, h], format: "rgba8unorm", usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
     const shape = [], text = [];
@@ -8441,7 +8986,7 @@ function bodyText(term, name) {
   if (!parts.length && term.type) parts.push(`${term.type.scheme} ${term.type.value}`.trim());
   return parts.length ? parts.join(" \xB7 ") : void 0;
 }
-function build(ct, seg, segments, maxCards) {
+function build(ct, seg, segments, maxCards, thumbs) {
   const [nx, ny, nz] = ct.dims, M = ct.ijkToRAS;
   const isCT = (ct.modality ?? "CT") === "CT";
   const wanted = new Set([...segments].sort((a, b) => b.voxels - a.voxels).slice(0, maxCards).map((s) => s.num));
@@ -8479,7 +9024,7 @@ function build(ct, seg, segments, maxCards) {
     if (!e) continue;
     const c = ras(e.x / e.n, e.y / e.n, e.z / e.n);
     const hu = isCT ? { mean: e.s / e.n, std: Math.sqrt(Math.max(0, e.s2 / e.n - (e.s / e.n) ** 2)) } : void 0;
-    specs.push({ anchorRAS: c, id: s.num, title: s.name, subtitle: bodyText(term[s.num], s.name), swatch: s.color, stat: { voxels: e.n, volumeCc: e.n * voxMm3 / 1e3, hu } });
+    specs.push({ anchorRAS: c, id: s.num, title: s.name, subtitle: bodyText(term[s.num], s.name), swatch: s.color, thumbs: thumbs?.(s.num), stat: { voxels: e.n, volumeCc: e.n * voxMm3 / 1e3, hu } });
     const [lx, ly, lz] = e.lo, [hx, hy, hz] = e.hi;
     geom.push({ corners: [[lx, ly, lz], [hx, ly, lz], [lx, hy, lz], [hx, hy, lz], [lx, ly, hz], [hx, ly, hz], [lx, hy, hz], [hx, hy, hz]].map(([i, j, k]) => ras(i, j, k)) });
   }
@@ -8529,7 +9074,7 @@ function mountSegmentCards(gpu, format, font, canvas, camera, hooks) {
       }
       const compact = segments.length > (hooks.compactThreshold ?? 10);
       const cap = compact ? hooks.maxCardsCompact ?? 15 : hooks.maxCards ?? 12;
-      const r = build(ct, seg, segments, cap);
+      const r = build(ct, seg, segments, cap, hooks.thumbs);
       geom = r.geom;
       overlay.setCards(r.specs, dpr, compact);
       const [nx, ny, nz] = ct.dims, M = ct.ijkToRAS;
@@ -8549,11 +9094,41 @@ function mountSegmentCards(gpu, format, font, canvas, camera, hooks) {
       }
       const reserved = hooks.reserved?.();
       const sv = hooks.segVisible;
-      const shown = sv ? geom.map((_, i) => {
+      const shown = geom.map((_, i) => {
         const id = overlay.spec(i)?.id;
-        return id == null ? true : sv(id);
-      }) : void 0;
-      const extra = Number.isFinite(minX) ? { boundary: { minX: Math.max(minX, 0), minY: Math.max(minY, 0), maxX: Math.min(maxX, w), maxY: Math.min(maxY, h) }, reserved, shown, ringGap: 22 * dpr } : { reserved, shown };
+        return id == null || !sv ? true : sv(id);
+      });
+      let extra;
+      if (Number.isFinite(minX)) {
+        const bnd = { minX: Math.max(minX, 0), minY: Math.max(minY, 0), maxX: Math.min(maxX, w), maxY: Math.min(maxY, h) };
+        let cw = 0, ch = 0;
+        for (let i = 0; i < overlay.count(); i++) {
+          const b = overlay.cardSize(i);
+          if (b) {
+            cw = Math.max(cw, b.w);
+            ch = Math.max(ch, b.h);
+          }
+        }
+        const gap = 8 * dpr;
+        const strip = (thickness, along, cardAcross, cardAlong) => Math.max(0, Math.floor(thickness / (cardAcross + gap))) * Math.max(0, Math.floor(along / (cardAlong + gap)));
+        const cap = cw > 0 && ch > 0 ? strip(bnd.minX, h, cw, ch) + strip(w - bnd.maxX, h, cw, ch) + strip(bnd.minY, w, ch, cw) + strip(h - bnd.maxY, w, ch, cw) : overlay.count();
+        if (cap < overlay.count()) {
+          const order = geom.map((_, i) => i).filter((i) => shown[i]).sort((a, b2) => (overlay.spec(b2)?.stat?.voxels ?? 0) - (overlay.spec(a)?.stat?.voxels ?? 0));
+          for (const i of order.slice(Math.max(0, cap))) shown[i] = false;
+        }
+        let fx = 0, fy = 0, fn = 0;
+        for (let i = 0; i < overlay.count(); i++) {
+          if (!shown[i]) continue;
+          const sp = overlay.spec(i);
+          if (!sp) continue;
+          const q = camera.worldToDisplay(sp.anchorRAS, w, h);
+          if (q.depth <= 0) continue;
+          fx += q.x;
+          fy += q.y;
+          fn++;
+        }
+        extra = { boundary: bnd, reserved, shown, ringGap: 22 * dpr, fanCenter: fn ? { x: fx / fn, y: fy / fn } : void 0 };
+      } else extra = { reserved, shown };
       overlay.render(view, camera, { w, h, dpr }, dt, void 0, extra);
       return !overlay.settled();
     },
@@ -8568,6 +9143,75 @@ function mountSegmentCards(gpu, format, font, canvas, camera, hooks) {
     bodyCss(i) {
       const b = overlay.body(i);
       return b ? { x: b.x / dpr, y: b.y / dpr } : null;
+    },
+    has(num) {
+      return overlay.hasId(num);
+    },
+    setHighlight(num) {
+      overlay.setHighlight(num);
+    }
+  };
+}
+
+// render/probe-cards.ts
+function mountProbeCard(gpu, format, font, projector, style) {
+  const overlay = new CardOverlay(gpu, format, font, style);
+  let shown = null;
+  let dirty = false;
+  return {
+    set(t) {
+      if (t && shown && t.num === shown.num) {
+        shown.anchorRAS = t.anchorRAS;
+        shown.keepOutRAS = t.keepOutRAS;
+        shown.cursorPx = t.cursorPx;
+        const sp = overlay.spec(0);
+        if (sp) sp.anchorRAS = t.anchorRAS;
+        else dirty = true;
+        return;
+      }
+      shown = t ? { ...t } : null;
+      dirty = true;
+    },
+    current() {
+      return shown?.num ?? null;
+    },
+    draw(view, w, h, dpr, dt) {
+      if (dirty) {
+        const specs = shown ? [{ anchorRAS: shown.anchorRAS, id: shown.num, title: shown.name, subtitle: shown.subtitle, swatch: shown.color, thumbs: shown.thumbs }] : [];
+        overlay.setCards(specs, dpr);
+        dirty = false;
+      }
+      if (!shown) return false;
+      const proj = projector();
+      const cur = shown.cursorPx;
+      const reserved = cur ? [{ x: cur.x - cur.r, y: cur.y - cur.r, w: cur.r * 2, h: cur.r * 2 }] : void 0;
+      let extra;
+      if (shown.keepOutRAS?.length) {
+        let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+        for (const c of shown.keepOutRAS) {
+          const q = proj.worldToDisplay(c, w, h);
+          minX = Math.min(minX, q.x);
+          maxX = Math.max(maxX, q.x);
+          minY = Math.min(minY, q.y);
+          maxY = Math.max(maxY, q.y);
+        }
+        if (Number.isFinite(minX)) {
+          extra = { boundary: { minX: Math.max(minX, 0), minY: Math.max(minY, 0), maxX: Math.min(maxX, w), maxY: Math.min(maxY, h) }, ringGap: 18 * dpr, reserved };
+        }
+      }
+      if (!extra && reserved) extra = { reserved };
+      overlay.render(view, proj, { w, h, dpr }, dt, void 0, extra);
+      return !overlay.settled();
+    }
+  };
+}
+
+// render/slice-projector.ts
+function sliceProjector(slice, orient, off01, slabMm) {
+  return {
+    worldToDisplay(p, w, h) {
+      const r = slice().rasToView(orient, off01(), p, w / h);
+      return { x: r.u * w, y: r.v * h, depth: Math.abs(r.distMm) <= slabMm() ? 1 : -1 };
     }
   };
 }
@@ -8975,16 +9619,108 @@ function installChrome(opts) {
   const segHost = document.createElement("div");
   pop.appendChild(segHost);
   const segRows = [];
+  let segPreviewHook;
+  const SEG_FILTER_MIN = 7;
+  const segFilterBar = document.createElement("div");
+  segFilterBar.style.cssText = "margin-top:6px;border-top:1px solid rgba(255,255,255,.12);padding-top:7px;";
+  segFilterBar.hidden = true;
+  const segFilter = document.createElement("input");
+  segFilter.type = "search";
+  segFilter.placeholder = "Filter segments (a, b = either)";
+  segFilter.spellcheck = false;
+  segFilter.autocomplete = "off";
+  segFilter.style.cssText = "box-sizing:border-box;width:100%;padding:5px 8px;border-radius:7px;outline:none;font:500 12.5px -apple-system,system-ui,sans-serif;color:#eaf0ff;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.20);";
+  segFilter.onfocus = () => {
+    segFilter.style.borderColor = "#54c6f0";
+  };
+  segFilter.onblur = () => {
+    segFilter.style.borderColor = "rgba(255,255,255,.20)";
+  };
+  const segFilterInfo = document.createElement("div");
+  segFilterInfo.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:5px;font:500 11px -apple-system,system-ui,sans-serif;color:rgba(234,240,255,.65);";
+  const segCount = document.createElement("span");
+  const segActions = document.createElement("span");
+  segActions.style.cssText = "display:flex;gap:6px;";
+  const actionBtn = (text, title, run) => {
+    const b = document.createElement("span");
+    b.textContent = text;
+    b.title = title;
+    b.style.cssText = "cursor:pointer;border-radius:6px;padding:2px 7px;white-space:nowrap;color:#9fe9ff;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.16);";
+    b.onpointerdown = (e) => e.stopPropagation();
+    b.onclick = (e) => {
+      e.stopPropagation();
+      run();
+    };
+    return b;
+  };
+  const segFilterTerms = () => segFilter.value.toLowerCase().split(/[,|]/).map((t) => t.trim()).filter(Boolean);
+  const segMatches = (name, terms) => !terms.length || terms.some((t) => name.toLowerCase().includes(t));
+  const setSegOpacities = (entries) => {
+    const S = opts.segments;
+    if (!S || !entries.length || S.enabled && !S.enabled()) return;
+    if (S.setMany) S.setMany(entries);
+    else for (const [n, o] of entries) S.set(n, o);
+    opts.onChange?.();
+    paintSegments();
+  };
+  const showOnly = actionBtn("Show only", "Show only the matching segments; hide the rest", () => {
+    const S = opts.segments;
+    const terms = segFilterTerms();
+    setSegOpacities(segRows.map((r) => [r.num, segMatches(r.name, terms) ? S.get(r.num) > 0 ? S.get(r.num) : 1 : 0]));
+  });
+  const hideThese = actionBtn("Hide", "Hide the matching segments", () => {
+    const terms = segFilterTerms();
+    setSegOpacities(segRows.filter((r) => segMatches(r.name, terms)).map((r) => [r.num, 0]));
+  });
+  const showAll = actionBtn("Show all", "Show every segment at full opacity", () => {
+    setSegOpacities(segRows.map((r) => [r.num, 1]));
+  });
+  segActions.append(showOnly, hideThese, showAll);
+  segFilterInfo.append(segCount, segActions);
+  segFilterBar.append(segFilter, segFilterInfo);
+  segHost.appendChild(segFilterBar);
+  const segListHost = document.createElement("div");
+  segHost.appendChild(segListHost);
+  function applySegFilter() {
+    const terms = segFilterTerms();
+    let shown = 0;
+    for (const r of segRows) {
+      const m = segMatches(r.name, terms);
+      r.row.style.display = m ? "flex" : "none";
+      if (m) shown++;
+    }
+    segCount.textContent = terms.length ? `${shown} of ${segRows.length}` : `${segRows.length} segments`;
+    showOnly.hidden = hideThese.hidden = !terms.length || !shown;
+  }
+  segFilter.oninput = applySegFilter;
+  segFilter.onkeydown = (e) => {
+    e.stopPropagation();
+    if (e.key === "Escape") {
+      e.preventDefault();
+      if (segFilter.value) {
+        segFilter.value = "";
+        applySegFilter();
+      } else segFilter.blur();
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      showOnly.click();
+    }
+  };
+  segFilter.onpointerdown = (e) => e.stopPropagation();
   function buildSegments() {
     const S = opts.segments;
     segRows.length = 0;
-    segHost.innerHTML = "";
+    segListHost.innerHTML = "";
+    segFilterBar.hidden = true;
     if (!S) return;
     const list = S.list();
     const noteText = S.note?.();
     if (!list.length && !noteText) return;
+    const filtering = list.length >= SEG_FILTER_MIN;
+    segFilterBar.hidden = !filtering;
+    if (!filtering && segFilter.value) segFilter.value = "";
     const wrap = document.createElement("div");
-    wrap.style.cssText = "margin-top:6px;border-top:1px solid rgba(255,255,255,.12);padding-top:6px;" + (list.length > 6 ? "max-height:210px;overflow-y:auto;" : "");
+    wrap.style.cssText = (filtering ? "margin-top:4px;" : "margin-top:6px;border-top:1px solid rgba(255,255,255,.12);") + "padding-top:6px;" + (filtering ? "max-height:210px;overflow-y:auto;" : "");
     for (const s of list) {
       const row = document.createElement("div");
       row.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:12px;padding:4px 2px;";
@@ -9005,15 +9741,63 @@ function installChrome(opts) {
         if (!(S.enabled && !S.enabled())) S.set(s.num, o);
       }, s.color, () => opts.onChange?.());
       wrap.appendChild(row);
-      segRows.push({ num: s.num, name: s.name, box, color: s.color, paint });
+      row.addEventListener("mouseenter", () => segPreviewHook?.(s.num, s.name));
+      segRows.push({ num: s.num, name: s.name, box, color: s.color, paint, row });
     }
+    let preview, previewName;
+    const previewCv = [];
+    if (S.thumbs) {
+      preview = document.createElement("div");
+      preview.style.cssText = "display:none;margin-top:6px;padding-top:6px;border-top:1px solid rgba(255,255,255,.12);";
+      const row = document.createElement("div");
+      row.style.cssText = "display:flex;align-items:center;gap:10px;";
+      for (const label of ["AP", "LAT"]) {
+        const wrap2 = document.createElement("div");
+        wrap2.style.cssText = "display:flex;flex-direction:column;align-items:center;gap:2px;";
+        const cvs = document.createElement("canvas");
+        cvs.width = cvs.height = 64;
+        cvs.style.cssText = "width:58px;height:58px;border-radius:6px;background:rgba(255,255,255,.05);box-shadow:inset 0 0 0 1px rgba(255,255,255,.10);";
+        const cap = document.createElement("span");
+        cap.textContent = label;
+        cap.style.cssText = "font:600 9px -apple-system,system-ui,sans-serif;color:rgba(234,246,255,.45);letter-spacing:.06em;";
+        wrap2.appendChild(cvs);
+        wrap2.appendChild(cap);
+        row.appendChild(wrap2);
+        previewCv.push(cvs);
+      }
+      previewName = document.createElement("div");
+      previewName.style.cssText = "flex:1 1 auto;min-width:0;font:600 12px -apple-system,system-ui,sans-serif;color:#eaf6ff;overflow:hidden;text-overflow:ellipsis;";
+      row.appendChild(previewName);
+      preview.appendChild(row);
+    }
+    const showPreview = (num, name) => {
+      if (!preview || !S.thumbs) return;
+      const t = num == null ? null : S.thumbs(num);
+      if (!t) {
+        preview.style.display = "none";
+        return;
+      }
+      preview.style.display = "block";
+      if (previewName) previewName.textContent = name ?? "";
+      for (const [i, buf] of [t.ap, t.lat].entries()) {
+        const g = previewCv[i].getContext("2d");
+        if (!g) continue;
+        previewCv[i].width = previewCv[i].height = t.size;
+        g.clearRect(0, 0, t.size, t.size);
+        g.putImageData(new ImageData(buf.slice(), t.size, t.size), 0, 0);
+      }
+    };
+    segPreviewHook = showPreview;
     if (noteText) {
       const n = document.createElement("div");
       n.textContent = noteText;
       n.style.cssText = "margin-top:6px;padding:5px 7px;border-radius:6px;background:rgba(255,196,84,.12);color:#ffc454;font:500 11.5px -apple-system,system-ui,sans-serif;line-height:1.35;";
       wrap.appendChild(n);
     }
-    segHost.appendChild(wrap);
+    wrap.addEventListener("mouseleave", () => segPreviewHook?.(null));
+    segListHost.appendChild(wrap);
+    if (preview) segListHost.appendChild(preview);
+    applySegFilter();
     paintSegments();
   }
   function paintSegments() {
@@ -9078,6 +9862,7 @@ function installChrome(opts) {
     pop.style.transform = "translateY(0)";
   };
   const hide = () => {
+    if (document.activeElement === segFilter) segFilter.blur();
     pop.style.opacity = "0";
     pop.style.pointerEvents = "none";
     pop.style.transform = "translateY(-6px)";
@@ -9093,15 +9878,16 @@ function installChrome(opts) {
     pinned = !pinned;
     pinned ? show() : hide();
   };
+  const typing = () => document.activeElement === segFilter;
   logo.onmouseleave = () => {
     logo.style.transform = "scale(1)";
     if (!pinned && !startOpen) setTimeout(() => {
-      if (!pop.matches(":hover") && !pinned) hide();
+      if (!pop.matches(":hover") && !pinned && !typing()) hide();
     }, 120);
   };
   pop.onmouseleave = () => {
     startOpen = false;
-    if (!pinned) hide();
+    if (!pinned && !typing()) hide();
   };
   const onDocDown = (e) => {
     const t = e.target;
@@ -9621,16 +10407,29 @@ async function main() {
   let sliceIx = null;
   const off = { axial: 0.5, coronal: 0.5, sagittal: 0.5 };
   const camera = framedCamera([0, 0, 0], 100);
+  let sliceDt = performance.now();
   const drawSlice = (p) => {
     if (!rs || !cv[p.cell].width) return;
     rs.slice.setPlane(p.orient, off[p.cell]);
-    rs.slice.renderToView(cx[p.cell].getCurrentTexture().createView({ format: srgb }), cv[p.cell].width, cv[p.cell].height);
+    const view = cx[p.cell].getCurrentTexture().createView({ format: srgb });
+    rs.slice.renderToView(view, cv[p.cell].width, cv[p.cell].height);
+    const pc = probeCards[p.cell];
+    if (pc && labelsOn) {
+      const now = performance.now(), dt = Math.min(0.05, (now - sliceDt) / 1e3);
+      sliceDt = now;
+      if (pc.draw(view, cv[p.cell].width, cv[p.cell].height, dpr3, dt)) {
+        requestAnimationFrame(() => drawSlice(p));
+      }
+    }
   };
   let xhair = null;
   const dpr3 = Math.min(2, globalThis.devicePixelRatio || 1);
   const cardFont = buildFontAtlas({ sizePx: 44, spread: 6, fontFamily: 'Helvetica, "Helvetica Neue", Arial, sans-serif' });
   let cardDt = performance.now();
   let labelsOn = true;
+  const probeCards = {};
+  let lastHit3d = null;
+  const probeStyle = { scale: 1.15 };
   const a3d = mountAdaptive3d({
     scene: () => rs?.scene ?? null,
     view: () => cx.threeD.getCurrentTexture().createView({ format: srgb }),
@@ -9642,7 +10441,9 @@ async function main() {
       const now = performance.now(), dt = (now - cardDt) / 1e3;
       cardDt = now;
       if (!labelsOn) return;
-      const moving = segCards.draw(cx.threeD.getCurrentTexture().createView({ format: srgb }), cv.threeD.width, cv.threeD.height, dpr3, dt);
+      const view = cx.threeD.getCurrentTexture().createView({ format: srgb });
+      let moving = segCards.draw(view, cv.threeD.width, cv.threeD.height, dpr3, dt);
+      if (probeCards.threeD?.draw(view, cv.threeD.width, cv.threeD.height, dpr3, dt)) moving = true;
       if (moving) a3d.draw();
     }
   });
@@ -9675,11 +10476,80 @@ async function main() {
       }
       return out;
     },
-    segVisible: (num) => rs?.isSegmentVisible(num) ?? true
+    segVisible: (num) => rs?.isSegmentVisible(num) ?? true,
     // hide a segment's card when it's hidden
+    thumbs: (num) => rs?.segmentThumbnails(num) ?? void 0
   });
   globalThis.__segCards = segCards;
   globalThis.__rs = () => rs;
+  for (const p of planes) {
+    probeCards[p.cell] = mountProbeCard(
+      gpu,
+      srgb,
+      cardFont,
+      () => sliceProjector(() => rs.slice, p.orient, () => off[p.cell], () => (sliceIx?.spacing(p.orient) ?? 2) / 2),
+      probeStyle
+    );
+  }
+  probeCards.threeD = mountProbeCard(gpu, srgb, cardFont, () => camera, probeStyle);
+  const setSliceProbe = (cell, orient, ras, cursorPx) => {
+    const hit = ras && rs ? rs.segmentAt(ras) : null;
+    if (!hit || !ras || !rs) {
+      probeCards[cell]?.set(null);
+      return null;
+    }
+    const fp = rs.segmentSliceFootprint(hit.num, orient, ras);
+    const anchor = fp?.centroid ?? ras;
+    const k = fp ? [[fp.lo[0], fp.lo[1], fp.lo[2]], [fp.hi[0], fp.lo[1], fp.lo[2]], [fp.lo[0], fp.hi[1], fp.hi[2]], [fp.hi[0], fp.hi[1], fp.hi[2]]] : void 0;
+    probeCards[cell]?.set({ anchorRAS: anchor, num: hit.num, name: hit.name, color: hit.color, keepOutRAS: k, cursorPx, thumbs: rs.segmentThumbnails(hit.num) ?? void 0 });
+    return hit.num;
+  };
+  for (const p of planes) {
+    const c = cv[p.cell];
+    c.addEventListener("pointermove", (e) => {
+      if (!rs || e.shiftKey || e.buttons !== 0) return;
+      const r = c.getBoundingClientRect();
+      if (!r.width || !r.height) return;
+      const u = (e.clientX - r.left) / r.width, v = (e.clientY - r.top) / r.height;
+      const ras = rs.slice.viewToRas(p.orient, off[p.cell], u, v, r.width / r.height);
+      setSliceProbe(p.cell, p.orient, ras, { x: u * c.width, y: v * c.height, r: 34 * dpr3 });
+      drawSlice(p);
+    });
+    c.addEventListener("pointerleave", () => {
+      setSliceProbe(p.cell, p.orient, null);
+      drawSlice(p);
+    });
+  }
+  {
+    const c = cv.threeD;
+    c.addEventListener("pointermove", (e) => {
+      if (!rs || e.shiftKey || e.buttons !== 0) return;
+      const r = c.getBoundingClientRect();
+      if (!r.width || !r.height) return;
+      const x = e.clientX - r.left, y = e.clientY - r.top;
+      const far = camera.displayToWorldAtDepth(x, y, 1e3, r.width, r.height);
+      const o = camera.position;
+      const hit = rs.segmentAlongRay(o, [far[0] - o[0], far[1] - o[1], far[2] - o[2]]);
+      lastHit3d = hit?.num ?? null;
+      segCards.setHighlight(hit?.num ?? null);
+      probeCards.threeD?.set(hit && !segCards.has(hit.num) ? {
+        anchorRAS: hit.ras,
+        num: hit.num,
+        name: hit.name,
+        color: hit.color,
+        cursorPx: { x: x / r.width * c.width, y: y / r.height * c.height, r: 38 * dpr3 },
+        thumbs: rs.segmentThumbnails(hit.num) ?? void 0
+      } : null);
+      draw3d();
+    });
+    c.addEventListener("pointerleave", () => {
+      segCards.setHighlight(null);
+      probeCards.threeD?.set(null);
+      draw3d();
+    });
+  }
+  globalThis.__probeCards = probeCards;
+  globalThis.__probe3d = () => lastHit3d;
   const drawAll = () => {
     for (const p of planes) drawSlice(p);
     draw3d();
@@ -9766,7 +10636,14 @@ async function main() {
         draw3d();
         xhair?.redraw();
       },
-      enabled: () => !!rs?.hasSeg && ((rs?.segOpacity() ?? 0) > 0 || (rs?.volumeOpacity() ?? 0) > 0)
+      setMany: (entries) => {
+        rs?.setSegmentOpacities(entries);
+        redrawSlices();
+        draw3d();
+        xhair?.redraw();
+      },
+      enabled: () => !!rs?.hasSeg && ((rs?.segOpacity() ?? 0) > 0 || (rs?.volumeOpacity() ?? 0) > 0),
+      thumbs: (num) => rs?.segmentThumbnails(num) ?? null
     }
   });
   const mosaic = createMosaic(document.querySelector("main"));
@@ -9902,7 +10779,18 @@ async function main() {
     getSlice: () => rs.slice,
     getCamera: () => camera,
     getOffset: (o) => off[o],
-    onJump: jumpAll
+    onJump: jumpAll,
+    // Shift+move in 3D should land on the SEGMENT you are pointing at, not on the skin the volume
+    // render happens to put in front of it. Same labelmap ray the hover probe uses; null (nothing
+    // segmented under the cursor) falls back to the composited pick.
+    pick3d: (u, v) => {
+      if (!rs) return null;
+      const r = cv.threeD.getBoundingClientRect();
+      if (!r.width || !r.height) return null;
+      const far = camera.displayToWorldAtDepth(u * r.width, v * r.height, 1e3, r.width, r.height);
+      const o = camera.position;
+      return rs.segmentAlongRay(o, [far[0] - o[0], far[1] - o[1], far[2] - o[2]])?.ras ?? null;
+    }
   });
   globalThis.__segDbg = {
     ready: () => !!rs,

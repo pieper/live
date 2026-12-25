@@ -1186,16 +1186,108 @@ function installChrome(opts) {
   const segHost = document.createElement("div");
   pop.appendChild(segHost);
   const segRows = [];
+  let segPreviewHook;
+  const SEG_FILTER_MIN = 7;
+  const segFilterBar = document.createElement("div");
+  segFilterBar.style.cssText = "margin-top:6px;border-top:1px solid rgba(255,255,255,.12);padding-top:7px;";
+  segFilterBar.hidden = true;
+  const segFilter = document.createElement("input");
+  segFilter.type = "search";
+  segFilter.placeholder = "Filter segments (a, b = either)";
+  segFilter.spellcheck = false;
+  segFilter.autocomplete = "off";
+  segFilter.style.cssText = "box-sizing:border-box;width:100%;padding:5px 8px;border-radius:7px;outline:none;font:500 12.5px -apple-system,system-ui,sans-serif;color:#eaf0ff;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.20);";
+  segFilter.onfocus = () => {
+    segFilter.style.borderColor = "#54c6f0";
+  };
+  segFilter.onblur = () => {
+    segFilter.style.borderColor = "rgba(255,255,255,.20)";
+  };
+  const segFilterInfo = document.createElement("div");
+  segFilterInfo.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:5px;font:500 11px -apple-system,system-ui,sans-serif;color:rgba(234,240,255,.65);";
+  const segCount = document.createElement("span");
+  const segActions = document.createElement("span");
+  segActions.style.cssText = "display:flex;gap:6px;";
+  const actionBtn = (text, title, run) => {
+    const b = document.createElement("span");
+    b.textContent = text;
+    b.title = title;
+    b.style.cssText = "cursor:pointer;border-radius:6px;padding:2px 7px;white-space:nowrap;color:#9fe9ff;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.16);";
+    b.onpointerdown = (e) => e.stopPropagation();
+    b.onclick = (e) => {
+      e.stopPropagation();
+      run();
+    };
+    return b;
+  };
+  const segFilterTerms = () => segFilter.value.toLowerCase().split(/[,|]/).map((t) => t.trim()).filter(Boolean);
+  const segMatches = (name, terms) => !terms.length || terms.some((t) => name.toLowerCase().includes(t));
+  const setSegOpacities = (entries) => {
+    const S = opts.segments;
+    if (!S || !entries.length || S.enabled && !S.enabled()) return;
+    if (S.setMany) S.setMany(entries);
+    else for (const [n, o] of entries) S.set(n, o);
+    opts.onChange?.();
+    paintSegments();
+  };
+  const showOnly = actionBtn("Show only", "Show only the matching segments; hide the rest", () => {
+    const S = opts.segments;
+    const terms = segFilterTerms();
+    setSegOpacities(segRows.map((r) => [r.num, segMatches(r.name, terms) ? S.get(r.num) > 0 ? S.get(r.num) : 1 : 0]));
+  });
+  const hideThese = actionBtn("Hide", "Hide the matching segments", () => {
+    const terms = segFilterTerms();
+    setSegOpacities(segRows.filter((r) => segMatches(r.name, terms)).map((r) => [r.num, 0]));
+  });
+  const showAll = actionBtn("Show all", "Show every segment at full opacity", () => {
+    setSegOpacities(segRows.map((r) => [r.num, 1]));
+  });
+  segActions.append(showOnly, hideThese, showAll);
+  segFilterInfo.append(segCount, segActions);
+  segFilterBar.append(segFilter, segFilterInfo);
+  segHost.appendChild(segFilterBar);
+  const segListHost = document.createElement("div");
+  segHost.appendChild(segListHost);
+  function applySegFilter() {
+    const terms = segFilterTerms();
+    let shown = 0;
+    for (const r of segRows) {
+      const m = segMatches(r.name, terms);
+      r.row.style.display = m ? "flex" : "none";
+      if (m) shown++;
+    }
+    segCount.textContent = terms.length ? `${shown} of ${segRows.length}` : `${segRows.length} segments`;
+    showOnly.hidden = hideThese.hidden = !terms.length || !shown;
+  }
+  segFilter.oninput = applySegFilter;
+  segFilter.onkeydown = (e) => {
+    e.stopPropagation();
+    if (e.key === "Escape") {
+      e.preventDefault();
+      if (segFilter.value) {
+        segFilter.value = "";
+        applySegFilter();
+      } else segFilter.blur();
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      showOnly.click();
+    }
+  };
+  segFilter.onpointerdown = (e) => e.stopPropagation();
   function buildSegments() {
     const S = opts.segments;
     segRows.length = 0;
-    segHost.innerHTML = "";
+    segListHost.innerHTML = "";
+    segFilterBar.hidden = true;
     if (!S) return;
     const list = S.list();
     const noteText = S.note?.();
     if (!list.length && !noteText) return;
+    const filtering = list.length >= SEG_FILTER_MIN;
+    segFilterBar.hidden = !filtering;
+    if (!filtering && segFilter.value) segFilter.value = "";
     const wrap = document.createElement("div");
-    wrap.style.cssText = "margin-top:6px;border-top:1px solid rgba(255,255,255,.12);padding-top:6px;" + (list.length > 6 ? "max-height:210px;overflow-y:auto;" : "");
+    wrap.style.cssText = (filtering ? "margin-top:4px;" : "margin-top:6px;border-top:1px solid rgba(255,255,255,.12);") + "padding-top:6px;" + (filtering ? "max-height:210px;overflow-y:auto;" : "");
     for (const s of list) {
       const row = document.createElement("div");
       row.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:12px;padding:4px 2px;";
@@ -1216,15 +1308,63 @@ function installChrome(opts) {
         if (!(S.enabled && !S.enabled())) S.set(s.num, o);
       }, s.color, () => opts.onChange?.());
       wrap.appendChild(row);
-      segRows.push({ num: s.num, name: s.name, box, color: s.color, paint });
+      row.addEventListener("mouseenter", () => segPreviewHook?.(s.num, s.name));
+      segRows.push({ num: s.num, name: s.name, box, color: s.color, paint, row });
     }
+    let preview, previewName;
+    const previewCv = [];
+    if (S.thumbs) {
+      preview = document.createElement("div");
+      preview.style.cssText = "display:none;margin-top:6px;padding-top:6px;border-top:1px solid rgba(255,255,255,.12);";
+      const row = document.createElement("div");
+      row.style.cssText = "display:flex;align-items:center;gap:10px;";
+      for (const label of ["AP", "LAT"]) {
+        const wrap2 = document.createElement("div");
+        wrap2.style.cssText = "display:flex;flex-direction:column;align-items:center;gap:2px;";
+        const cvs = document.createElement("canvas");
+        cvs.width = cvs.height = 64;
+        cvs.style.cssText = "width:58px;height:58px;border-radius:6px;background:rgba(255,255,255,.05);box-shadow:inset 0 0 0 1px rgba(255,255,255,.10);";
+        const cap = document.createElement("span");
+        cap.textContent = label;
+        cap.style.cssText = "font:600 9px -apple-system,system-ui,sans-serif;color:rgba(234,246,255,.45);letter-spacing:.06em;";
+        wrap2.appendChild(cvs);
+        wrap2.appendChild(cap);
+        row.appendChild(wrap2);
+        previewCv.push(cvs);
+      }
+      previewName = document.createElement("div");
+      previewName.style.cssText = "flex:1 1 auto;min-width:0;font:600 12px -apple-system,system-ui,sans-serif;color:#eaf6ff;overflow:hidden;text-overflow:ellipsis;";
+      row.appendChild(previewName);
+      preview.appendChild(row);
+    }
+    const showPreview = (num, name) => {
+      if (!preview || !S.thumbs) return;
+      const t = num == null ? null : S.thumbs(num);
+      if (!t) {
+        preview.style.display = "none";
+        return;
+      }
+      preview.style.display = "block";
+      if (previewName) previewName.textContent = name ?? "";
+      for (const [i, buf] of [t.ap, t.lat].entries()) {
+        const g = previewCv[i].getContext("2d");
+        if (!g) continue;
+        previewCv[i].width = previewCv[i].height = t.size;
+        g.clearRect(0, 0, t.size, t.size);
+        g.putImageData(new ImageData(buf.slice(), t.size, t.size), 0, 0);
+      }
+    };
+    segPreviewHook = showPreview;
     if (noteText) {
       const n = document.createElement("div");
       n.textContent = noteText;
       n.style.cssText = "margin-top:6px;padding:5px 7px;border-radius:6px;background:rgba(255,196,84,.12);color:#ffc454;font:500 11.5px -apple-system,system-ui,sans-serif;line-height:1.35;";
       wrap.appendChild(n);
     }
-    segHost.appendChild(wrap);
+    wrap.addEventListener("mouseleave", () => segPreviewHook?.(null));
+    segListHost.appendChild(wrap);
+    if (preview) segListHost.appendChild(preview);
+    applySegFilter();
     paintSegments();
   }
   function paintSegments() {
@@ -1289,6 +1429,7 @@ function installChrome(opts) {
     pop.style.transform = "translateY(0)";
   };
   const hide = () => {
+    if (document.activeElement === segFilter) segFilter.blur();
     pop.style.opacity = "0";
     pop.style.pointerEvents = "none";
     pop.style.transform = "translateY(-6px)";
@@ -1304,15 +1445,16 @@ function installChrome(opts) {
     pinned = !pinned;
     pinned ? show() : hide();
   };
+  const typing = () => document.activeElement === segFilter;
   logo.onmouseleave = () => {
     logo.style.transform = "scale(1)";
     if (!pinned && !startOpen) setTimeout(() => {
-      if (!pop.matches(":hover") && !pinned) hide();
+      if (!pop.matches(":hover") && !pinned && !typing()) hide();
     }, 120);
   };
   pop.onmouseleave = () => {
     startOpen = false;
-    if (!pinned) hide();
+    if (!pinned && !typing()) hide();
   };
   const onDocDown = (e) => {
     const t = e.target;
@@ -2951,7 +3093,7 @@ var SliceRenderer = class {
     if (!bg && !fg) {
       this.lutTex = void 0;
       this.u[35] = 0;
-      this.u[58] = 0;
+      this.u[74] = 0;
       if (this.scalarTex) this.rebind();
       return;
     }
@@ -4238,18 +4380,19 @@ fn sample_field_seg${s}(wp : vec3<f32>, rd : vec3<f32>) -> vec4<f32> {
 var INIT_WGSL = (
   /* wgsl */
   `
-struct U { dims : vec4<u32> };
+struct U { dims : vec4<u32>, lo : vec4<u32> };   // lo = dispatch origin, so a paint stroke re-bakes only the box it touched
 @group(0) @binding(0) var t_label : texture_3d<u32>;
 @group(0) @binding(1) var t_out : texture_storage_3d<rgba16float, write>;
 @group(0) @binding(2) var<uniform> u_pal : array<vec4<f32>, 256>;
 @group(0) @binding(3) var<uniform> u : U;
 @compute @workgroup_size(4, 4, 4)
 fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
-  if (any(gid >= u.dims.xyz)) { return; }
-  let label = textureLoad(t_label, vec3<i32>(gid), 0).r;
+  let g = gid + u.lo.xyz;
+  if (any(g >= u.dims.xyz)) { return; }
+  let label = textureLoad(t_label, vec3<i32>(g), 0).r;
   let pal = u_pal[label & 255u];
   let present = select(0.0, 1.0, label != 0u);
-  textureStore(t_out, vec3<i32>(gid), vec4<f32>(pal.rgb, present * pal.a));
+  textureStore(t_out, vec3<i32>(g), vec4<f32>(pal.rgb, present * pal.a));
 }`
 );
 var BLUR_WGSL = (
@@ -4279,6 +4422,8 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
   textureStore(t_out, c, vec4<f32>(center.rgb, asum));
 }`
 );
+var BLUR_W_OFFSET = 32;
+var BLUR_U_SIZE = BLUR_W_OFFSET + 64;
 function gaussHalfKernel(sigma) {
   const radius = Math.max(1, Math.min(15, Math.ceil(3 * sigma)));
   const raw = new Float32Array(radius + 1);
@@ -4302,8 +4447,8 @@ function bakeColorizeRGBA(dev, labelmap, dims, palette, sigmaVoxels = 1.5) {
   const palData = new Float32Array(256 * 4);
   palData.set(palette.subarray(0, Math.min(palette.length, 256 * 4)));
   dev.queue.writeBuffer(palBuf, 0, palData);
-  const dimsBuf = dev.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-  dev.queue.writeBuffer(dimsBuf, 0, new Uint32Array([dx, dy, dz, 0]));
+  const dimsBuf = dev.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  dev.queue.writeBuffer(dimsBuf, 0, new Uint32Array([dx, dy, dz, 0, 0, 0, 0, 0]));
   const gx = Math.ceil(dx / 4), gy = Math.ceil(dy / 4), gz = Math.ceil(dz / 4);
   const initPipe = dev.createComputePipeline({ layout: "auto", compute: { module: dev.createShaderModule({ code: INIT_WGSL }), entryPoint: "main" } });
   const initBind = dev.createBindGroup({ layout: initPipe.getBindGroupLayout(0), entries: [
@@ -4330,9 +4475,9 @@ function bakeColorizeRGBA(dev, labelmap, dims, palette, sigmaVoxels = 1.5) {
   const blurPipe = dev.createComputePipeline({ layout: "auto", compute: { module: dev.createShaderModule({ code: BLUR_WGSL }), entryPoint: "main" } });
   const passes = [[texA, texB, 0], [texB, texA, 1], [texA, texB, 2]];
   for (const [src, dst, axis] of passes) {
-    const ub = dev.createBuffer({ size: 16 + 16 + 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    const ub = dev.createBuffer({ size: BLUR_U_SIZE, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     dev.queue.writeBuffer(ub, 0, new Uint32Array([dx, dy, dz, 0, axis, radius, 0, 0]));
-    dev.queue.writeBuffer(ub, 32, w);
+    dev.queue.writeBuffer(ub, BLUR_W_OFFSET, w);
     const b = dev.createBindGroup({ layout: blurPipe.getBindGroupLayout(0), entries: [
       { binding: 0, resource: src.createView() },
       { binding: 1, resource: dst.createView() },
@@ -4368,8 +4513,8 @@ var ColorizeBaker = class {
       this.ownsLabel = true;
     }
     this.palBuf = dev.createBuffer({ size: 256 * 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-    this.dimsBuf = dev.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-    dev.queue.writeBuffer(this.dimsBuf, 0, new Uint32Array([dx, dy, dz, 0]));
+    this.dimsBuf = dev.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    dev.queue.writeBuffer(this.dimsBuf, 0, new Uint32Array([dx, dy, dz, 0, 0, 0, 0, 0]));
     this.initPipe = dev.createComputePipeline({ layout: "auto", compute: { module: dev.createShaderModule({ code: INIT_WGSL }), entryPoint: "main" } });
     this.blurPipe = dev.createComputePipeline({ layout: "auto", compute: { module: dev.createShaderModule({ code: BLUR_WGSL }), entryPoint: "main" } });
     this.g = [Math.ceil(dx / 4), Math.ceil(dy / 4), Math.ceil(dz / 4)];
@@ -4392,20 +4537,67 @@ var ColorizeBaker = class {
     const [dx, dy] = this.dims;
     this.dev.queue.writeTexture({ texture: this.labelTex }, labelmap, { bytesPerRow: dx, rowsPerImage: dy }, this.dims);
   }
+  /** Re-upload only the voxel box `lo..hi` (inclusive) of an edited labelmap. A brush stamp touches a
+   *  few thousand voxels; re-uploading the whole labelmap for them is what made live paint wait for
+   *  the mouse button. Rows of a sub-box are not contiguous in the source, so they are repacked into
+   *  a tight staging buffer first - still orders of magnitude less traffic than the full volume. */
+  updateRegion(labelmap, lo, hi) {
+    if (!this.ownsLabel) throw new Error("ColorizeBaker.updateRegion: label texture is external");
+    const [dx, dy, dz] = this.dims;
+    const x0 = Math.max(0, lo[0] | 0), y0 = Math.max(0, lo[1] | 0), z0 = Math.max(0, lo[2] | 0);
+    const x1 = Math.min(dx - 1, hi[0] | 0), y1 = Math.min(dy - 1, hi[1] | 0), z1 = Math.min(dz - 1, hi[2] | 0);
+    if (x1 < x0 || y1 < y0 || z1 < z0) return;
+    const w = x1 - x0 + 1, h = y1 - y0 + 1, d = z1 - z0 + 1;
+    if (w === dx && h === dy && d === dz) {
+      this.updateLabelmap(labelmap);
+      return;
+    }
+    const box = new Uint8Array(w * h * d);
+    for (let k = 0; k < d; k++) {
+      const srcZ = (z0 + k) * dx * dy, dstZ = k * w * h;
+      for (let j = 0; j < h; j++) {
+        const src = srcZ + (y0 + j) * dx + x0;
+        box.set(labelmap.subarray(src, src + w), dstZ + j * w);
+      }
+    }
+    this.dev.queue.writeTexture({ texture: this.labelTex, origin: [x0, y0, z0] }, box, { bytesPerRow: w, rowsPerImage: h }, [w, h, d]);
+  }
   /** Allocate an output texture sized/typed for this baker's labelmap (caller owns it). */
   output() {
     return this.dev.createTexture({ size: this.dims, dimension: "3d", format: "rgba16float", usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING });
   }
   /** (Re)colorize into `out` with `palette` (256*4 f32: rgb + presence*opacity) and Gaussian
-   *  `sigmaVoxels` (0 = crisp, for the 2D slice overlay). In place — reuses everything resident. */
-  bakeInto(out, palette, sigmaVoxels = 1.5) {
-    const dev = this.dev, [gx, gy, gz] = this.g, [dx, dy, dz] = this.dims;
+   *  `sigmaVoxels` (0 = crisp, for the 2D slice overlay). In place — reuses everything resident.
+   *
+   *  `region` rewrites only that voxel box of `out`, leaving the rest as it stands — the live paint
+   *  path, where a brush stamp must not cost a pass over the whole volume. It applies to the CRISP
+   *  bake only, and is ignored when smoothing, because the separable blur ping-pongs THROUGH `out`:
+   *  the X pass would leave X-only-blurred alpha in the halo ring that the final Z pass does not
+   *  cover, and no choice of boxes avoids it with two textures (the box would have to grow by the
+   *  kernel radius in z and shrink by it in y at the same time). A region-accurate smooth bake needs
+   *  a third scratch volume, which is not worth 8 bytes per voxel here. */
+  bakeInto(out, palette, sigmaVoxels = 1.5, region) {
+    const dev = this.dev, [dx, dy, dz] = this.dims;
     const palData = new Float32Array(256 * 4);
     palData.set(palette.subarray(0, Math.min(palette.length, 256 * 4)));
     dev.queue.writeBuffer(this.palBuf, 0, palData);
     const enc = dev.createCommandEncoder();
     const smooth = sigmaVoxels > 0;
     if (smooth && !this.scratch) this.scratch = this.output();
+    const lo = [0, 0, 0];
+    let g = this.g;
+    if (region && !smooth) {
+      const dims = [dx, dy, dz];
+      const gg = [1, 1, 1];
+      for (let a = 0; a < 3; a++) {
+        const l = Math.max(0, Math.floor(region.lo[a])), h = Math.min(dims[a] - 1, Math.ceil(region.hi[a]));
+        if (h < l) return;
+        lo[a] = l;
+        gg[a] = Math.ceil((h - l + 1) / 4);
+      }
+      g = gg;
+    }
+    dev.queue.writeBuffer(this.dimsBuf, 0, new Uint32Array([dx, dy, dz, 0, lo[0], lo[1], lo[2], 0]));
     const initDst = smooth ? this.scratch : out;
     const initBind = dev.createBindGroup({ layout: this.initPipe.getBindGroupLayout(0), entries: [
       { binding: 0, resource: this.labelTex.createView() },
@@ -4417,7 +4609,7 @@ var ColorizeBaker = class {
       const p = enc.beginComputePass();
       p.setPipeline(this.initPipe);
       p.setBindGroup(0, initBind);
-      p.dispatchWorkgroups(gx, gy, gz);
+      p.dispatchWorkgroups(...g);
       p.end();
     }
     if (smooth) {
@@ -4425,9 +4617,9 @@ var ColorizeBaker = class {
       const { radius, w } = gaussHalfKernel(sigmaVoxels);
       const passes = [[s, out, 0], [out, s, 1], [s, out, 2]];
       for (const [src, dst, axis] of passes) {
-        const ub = dev.createBuffer({ size: 16 + 16 + 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+        const ub = dev.createBuffer({ size: BLUR_U_SIZE, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
         dev.queue.writeBuffer(ub, 0, new Uint32Array([dx, dy, dz, 0, axis, radius, 0, 0]));
-        dev.queue.writeBuffer(ub, 32, w);
+        dev.queue.writeBuffer(ub, BLUR_W_OFFSET, w);
         const b = dev.createBindGroup({ layout: this.blurPipe.getBindGroupLayout(0), entries: [
           { binding: 0, resource: src.createView() },
           { binding: 1, resource: dst.createView() },
@@ -4436,7 +4628,7 @@ var ColorizeBaker = class {
         const p = enc.beginComputePass();
         p.setPipeline(this.blurPipe);
         p.setBindGroup(0, b);
-        p.dispatchWorkgroups(gx, gy, gz);
+        p.dispatchWorkgroups(...this.g);
         p.end();
       }
     }

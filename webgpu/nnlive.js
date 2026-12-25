@@ -1697,7 +1697,7 @@ var SliceRenderer = class {
     if (!bg && !fg) {
       this.lutTex = void 0;
       this.u[35] = 0;
-      this.u[58] = 0;
+      this.u[74] = 0;
       if (this.scalarTex) this.rebind();
       return;
     }
@@ -2732,18 +2732,19 @@ fn sample_field_fid${s}(wp : vec3<f32>, rd : vec3<f32>) -> vec4<f32> {
 var INIT_WGSL = (
   /* wgsl */
   `
-struct U { dims : vec4<u32> };
+struct U { dims : vec4<u32>, lo : vec4<u32> };   // lo = dispatch origin, so a paint stroke re-bakes only the box it touched
 @group(0) @binding(0) var t_label : texture_3d<u32>;
 @group(0) @binding(1) var t_out : texture_storage_3d<rgba16float, write>;
 @group(0) @binding(2) var<uniform> u_pal : array<vec4<f32>, 256>;
 @group(0) @binding(3) var<uniform> u : U;
 @compute @workgroup_size(4, 4, 4)
 fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
-  if (any(gid >= u.dims.xyz)) { return; }
-  let label = textureLoad(t_label, vec3<i32>(gid), 0).r;
+  let g = gid + u.lo.xyz;
+  if (any(g >= u.dims.xyz)) { return; }
+  let label = textureLoad(t_label, vec3<i32>(g), 0).r;
   let pal = u_pal[label & 255u];
   let present = select(0.0, 1.0, label != 0u);
-  textureStore(t_out, vec3<i32>(gid), vec4<f32>(pal.rgb, present * pal.a));
+  textureStore(t_out, vec3<i32>(g), vec4<f32>(pal.rgb, present * pal.a));
 }`
 );
 var BLUR_WGSL = (
@@ -2773,6 +2774,8 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
   textureStore(t_out, c, vec4<f32>(center.rgb, asum));
 }`
 );
+var BLUR_W_OFFSET = 32;
+var BLUR_U_SIZE = BLUR_W_OFFSET + 64;
 function gaussHalfKernel(sigma) {
   const radius = Math.max(1, Math.min(15, Math.ceil(3 * sigma)));
   const raw = new Float32Array(radius + 1);
@@ -2796,8 +2799,8 @@ function bakeColorizeRGBA(dev, labelmap, dims, palette, sigmaVoxels = 1.5) {
   const palData = new Float32Array(256 * 4);
   palData.set(palette.subarray(0, Math.min(palette.length, 256 * 4)));
   dev.queue.writeBuffer(palBuf, 0, palData);
-  const dimsBuf = dev.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-  dev.queue.writeBuffer(dimsBuf, 0, new Uint32Array([dx, dy, dz, 0]));
+  const dimsBuf = dev.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  dev.queue.writeBuffer(dimsBuf, 0, new Uint32Array([dx, dy, dz, 0, 0, 0, 0, 0]));
   const gx = Math.ceil(dx / 4), gy = Math.ceil(dy / 4), gz = Math.ceil(dz / 4);
   const initPipe = dev.createComputePipeline({ layout: "auto", compute: { module: dev.createShaderModule({ code: INIT_WGSL }), entryPoint: "main" } });
   const initBind = dev.createBindGroup({ layout: initPipe.getBindGroupLayout(0), entries: [
@@ -2824,9 +2827,9 @@ function bakeColorizeRGBA(dev, labelmap, dims, palette, sigmaVoxels = 1.5) {
   const blurPipe = dev.createComputePipeline({ layout: "auto", compute: { module: dev.createShaderModule({ code: BLUR_WGSL }), entryPoint: "main" } });
   const passes = [[texA, texB, 0], [texB, texA, 1], [texA, texB, 2]];
   for (const [src, dst, axis] of passes) {
-    const ub = dev.createBuffer({ size: 16 + 16 + 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    const ub = dev.createBuffer({ size: BLUR_U_SIZE, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     dev.queue.writeBuffer(ub, 0, new Uint32Array([dx, dy, dz, 0, axis, radius, 0, 0]));
-    dev.queue.writeBuffer(ub, 32, w);
+    dev.queue.writeBuffer(ub, BLUR_W_OFFSET, w);
     const b = dev.createBindGroup({ layout: blurPipe.getBindGroupLayout(0), entries: [
       { binding: 0, resource: src.createView() },
       { binding: 1, resource: dst.createView() },
@@ -3555,7 +3558,7 @@ function mountAdaptiveLoop(opts) {
   };
 }
 function mountAdaptive3d(opts) {
-  const budget = new BudgetController({ targetMs: opts.targetMs ?? 16 });
+  const budget = new BudgetController({ targetMs: opts.targetMs ?? 16, startPx: opts.startPx });
   const DBG = typeof location !== "undefined" && new URLSearchParams(location.search).has("perf");
   let dbgN = 0, dbgMoving = 0, dbgSettled = 0, dbgLast = 0;
   const dbgTick = (kind, ms, s, k = 1) => {

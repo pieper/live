@@ -465,7 +465,7 @@ function mountAdaptiveLoop(opts) {
   };
 }
 function mountAdaptive3d(opts) {
-  const budget = new BudgetController({ targetMs: opts.targetMs ?? 16 });
+  const budget = new BudgetController({ targetMs: opts.targetMs ?? 16, startPx: opts.startPx });
   const DBG = typeof location !== "undefined" && new URLSearchParams(location.search).has("perf");
   let dbgN = 0, dbgMoving = 0, dbgSettled = 0, dbgLast = 0;
   const dbgTick = (kind, ms, s, k = 1) => {
@@ -1959,18 +1959,19 @@ var EditableSegmentation = class {
 var INIT_WGSL = (
   /* wgsl */
   `
-struct U { dims : vec4<u32> };
+struct U { dims : vec4<u32>, lo : vec4<u32> };   // lo = dispatch origin, so a paint stroke re-bakes only the box it touched
 @group(0) @binding(0) var t_label : texture_3d<u32>;
 @group(0) @binding(1) var t_out : texture_storage_3d<rgba16float, write>;
 @group(0) @binding(2) var<uniform> u_pal : array<vec4<f32>, 256>;
 @group(0) @binding(3) var<uniform> u : U;
 @compute @workgroup_size(4, 4, 4)
 fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
-  if (any(gid >= u.dims.xyz)) { return; }
-  let label = textureLoad(t_label, vec3<i32>(gid), 0).r;
+  let g = gid + u.lo.xyz;
+  if (any(g >= u.dims.xyz)) { return; }
+  let label = textureLoad(t_label, vec3<i32>(g), 0).r;
   let pal = u_pal[label & 255u];
   let present = select(0.0, 1.0, label != 0u);
-  textureStore(t_out, vec3<i32>(gid), vec4<f32>(pal.rgb, present * pal.a));
+  textureStore(t_out, vec3<i32>(g), vec4<f32>(pal.rgb, present * pal.a));
 }`
 );
 var BLUR_WGSL = (
@@ -2000,6 +2001,8 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
   textureStore(t_out, c, vec4<f32>(center.rgb, asum));
 }`
 );
+var BLUR_W_OFFSET = 32;
+var BLUR_U_SIZE = BLUR_W_OFFSET + 64;
 function gaussHalfKernel(sigma) {
   const radius = Math.max(1, Math.min(15, Math.ceil(3 * sigma)));
   const raw = new Float32Array(radius + 1);
@@ -2031,8 +2034,8 @@ var ColorizeBaker = class {
       this.ownsLabel = true;
     }
     this.palBuf = dev.createBuffer({ size: 256 * 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-    this.dimsBuf = dev.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-    dev.queue.writeBuffer(this.dimsBuf, 0, new Uint32Array([dx, dy, dz, 0]));
+    this.dimsBuf = dev.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    dev.queue.writeBuffer(this.dimsBuf, 0, new Uint32Array([dx, dy, dz, 0, 0, 0, 0, 0]));
     this.initPipe = dev.createComputePipeline({ layout: "auto", compute: { module: dev.createShaderModule({ code: INIT_WGSL }), entryPoint: "main" } });
     this.blurPipe = dev.createComputePipeline({ layout: "auto", compute: { module: dev.createShaderModule({ code: BLUR_WGSL }), entryPoint: "main" } });
     this.g = [Math.ceil(dx / 4), Math.ceil(dy / 4), Math.ceil(dz / 4)];
@@ -2055,20 +2058,67 @@ var ColorizeBaker = class {
     const [dx, dy] = this.dims;
     this.dev.queue.writeTexture({ texture: this.labelTex }, labelmap, { bytesPerRow: dx, rowsPerImage: dy }, this.dims);
   }
+  /** Re-upload only the voxel box `lo..hi` (inclusive) of an edited labelmap. A brush stamp touches a
+   *  few thousand voxels; re-uploading the whole labelmap for them is what made live paint wait for
+   *  the mouse button. Rows of a sub-box are not contiguous in the source, so they are repacked into
+   *  a tight staging buffer first - still orders of magnitude less traffic than the full volume. */
+  updateRegion(labelmap, lo, hi) {
+    if (!this.ownsLabel) throw new Error("ColorizeBaker.updateRegion: label texture is external");
+    const [dx, dy, dz] = this.dims;
+    const x0 = Math.max(0, lo[0] | 0), y0 = Math.max(0, lo[1] | 0), z0 = Math.max(0, lo[2] | 0);
+    const x1 = Math.min(dx - 1, hi[0] | 0), y1 = Math.min(dy - 1, hi[1] | 0), z1 = Math.min(dz - 1, hi[2] | 0);
+    if (x1 < x0 || y1 < y0 || z1 < z0) return;
+    const w = x1 - x0 + 1, h = y1 - y0 + 1, d = z1 - z0 + 1;
+    if (w === dx && h === dy && d === dz) {
+      this.updateLabelmap(labelmap);
+      return;
+    }
+    const box = new Uint8Array(w * h * d);
+    for (let k = 0; k < d; k++) {
+      const srcZ = (z0 + k) * dx * dy, dstZ = k * w * h;
+      for (let j = 0; j < h; j++) {
+        const src = srcZ + (y0 + j) * dx + x0;
+        box.set(labelmap.subarray(src, src + w), dstZ + j * w);
+      }
+    }
+    this.dev.queue.writeTexture({ texture: this.labelTex, origin: [x0, y0, z0] }, box, { bytesPerRow: w, rowsPerImage: h }, [w, h, d]);
+  }
   /** Allocate an output texture sized/typed for this baker's labelmap (caller owns it). */
   output() {
     return this.dev.createTexture({ size: this.dims, dimension: "3d", format: "rgba16float", usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING });
   }
   /** (Re)colorize into `out` with `palette` (256*4 f32: rgb + presence*opacity) and Gaussian
-   *  `sigmaVoxels` (0 = crisp, for the 2D slice overlay). In place — reuses everything resident. */
-  bakeInto(out, palette, sigmaVoxels = 1.5) {
-    const dev = this.dev, [gx, gy, gz] = this.g, [dx, dy, dz] = this.dims;
+   *  `sigmaVoxels` (0 = crisp, for the 2D slice overlay). In place — reuses everything resident.
+   *
+   *  `region` rewrites only that voxel box of `out`, leaving the rest as it stands — the live paint
+   *  path, where a brush stamp must not cost a pass over the whole volume. It applies to the CRISP
+   *  bake only, and is ignored when smoothing, because the separable blur ping-pongs THROUGH `out`:
+   *  the X pass would leave X-only-blurred alpha in the halo ring that the final Z pass does not
+   *  cover, and no choice of boxes avoids it with two textures (the box would have to grow by the
+   *  kernel radius in z and shrink by it in y at the same time). A region-accurate smooth bake needs
+   *  a third scratch volume, which is not worth 8 bytes per voxel here. */
+  bakeInto(out, palette, sigmaVoxels = 1.5, region) {
+    const dev = this.dev, [dx, dy, dz] = this.dims;
     const palData = new Float32Array(256 * 4);
     palData.set(palette.subarray(0, Math.min(palette.length, 256 * 4)));
     dev.queue.writeBuffer(this.palBuf, 0, palData);
     const enc = dev.createCommandEncoder();
     const smooth = sigmaVoxels > 0;
     if (smooth && !this.scratch) this.scratch = this.output();
+    const lo = [0, 0, 0];
+    let g = this.g;
+    if (region && !smooth) {
+      const dims = [dx, dy, dz];
+      const gg = [1, 1, 1];
+      for (let a = 0; a < 3; a++) {
+        const l = Math.max(0, Math.floor(region.lo[a])), h = Math.min(dims[a] - 1, Math.ceil(region.hi[a]));
+        if (h < l) return;
+        lo[a] = l;
+        gg[a] = Math.ceil((h - l + 1) / 4);
+      }
+      g = gg;
+    }
+    dev.queue.writeBuffer(this.dimsBuf, 0, new Uint32Array([dx, dy, dz, 0, lo[0], lo[1], lo[2], 0]));
     const initDst = smooth ? this.scratch : out;
     const initBind = dev.createBindGroup({ layout: this.initPipe.getBindGroupLayout(0), entries: [
       { binding: 0, resource: this.labelTex.createView() },
@@ -2080,7 +2130,7 @@ var ColorizeBaker = class {
       const p = enc.beginComputePass();
       p.setPipeline(this.initPipe);
       p.setBindGroup(0, initBind);
-      p.dispatchWorkgroups(gx, gy, gz);
+      p.dispatchWorkgroups(...g);
       p.end();
     }
     if (smooth) {
@@ -2088,9 +2138,9 @@ var ColorizeBaker = class {
       const { radius, w } = gaussHalfKernel(sigmaVoxels);
       const passes = [[s, out, 0], [out, s, 1], [s, out, 2]];
       for (const [src, dst, axis] of passes) {
-        const ub = dev.createBuffer({ size: 16 + 16 + 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+        const ub = dev.createBuffer({ size: BLUR_U_SIZE, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
         dev.queue.writeBuffer(ub, 0, new Uint32Array([dx, dy, dz, 0, axis, radius, 0, 0]));
-        dev.queue.writeBuffer(ub, 32, w);
+        dev.queue.writeBuffer(ub, BLUR_W_OFFSET, w);
         const b = dev.createBindGroup({ layout: this.blurPipe.getBindGroupLayout(0), entries: [
           { binding: 0, resource: src.createView() },
           { binding: 1, resource: dst.createView() },
@@ -2099,7 +2149,7 @@ var ColorizeBaker = class {
         const p = enc.beginComputePass();
         p.setPipeline(this.blurPipe);
         p.setBindGroup(0, b);
-        p.dispatchWorkgroups(gx, gy, gz);
+        p.dispatchWorkgroups(...this.g);
         p.end();
       }
     }

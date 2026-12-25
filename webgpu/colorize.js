@@ -1713,7 +1713,7 @@ var SliceRenderer = class {
     if (!bg && !fg) {
       this.lutTex = void 0;
       this.u[35] = 0;
-      this.u[58] = 0;
+      this.u[74] = 0;
       if (this.scalarTex) this.rebind();
       return;
     }
@@ -3106,6 +3106,47 @@ var CT_PRESETS = {
 };
 var CT_PRESET_NAMES = Object.keys(CT_PRESETS);
 
+// render/vp-preset.ts
+var VP_BASE = "https://raw.githubusercontent.com/SlicerMorph/VPs/main/presets/";
+var VP_PRESETS = {
+  "diceCT_16": "diceCT_16.vp.json",
+  "CT-Chest-Contrast-Enhanced": "CT-Chest-Contrast-Enhanced.vp.json",
+  "Bat-8bit": "Bat-8bit.vp.json",
+  "Skin": "Skin.vp.json",
+  "Skin_and_Skel": "Skin_and_Skel.vp.json"
+};
+async function fetchVP(name) {
+  const file = VP_PRESETS[name] ?? (name.endsWith(".json") || name.startsWith("http") ? name : name + ".vp.json");
+  const url = file.startsWith("http") ? file : VP_BASE + file;
+  const r = await fetch(url);
+  if (!r.ok) throw new Error(`VP fetch ${r.status} ${url}`);
+  return await r.json();
+}
+function lutFromVP(vp, volRange) {
+  const vprop = vp.volumeProperties[0];
+  const comp = vprop.components[0];
+  const cpts = comp.rgbTransferFunction.points;
+  const eff = vprop.effectiveRange ?? [cpts[0].x, cpts[cpts.length - 1].x];
+  const opRaw = comp.scalarOpacity.points.map((p) => [p.x, p.y ?? 0]);
+  const firstNZ = opRaw.find((p) => p[1] > 0);
+  let effLo = eff[0];
+  if (firstNZ) {
+    const zerosBelow = opRaw.filter((p) => p[1] === 0 && p[0] < firstNZ[0]).map((p) => p[0]);
+    if (zerosBelow.length) effLo = Math.min(effLo, Math.max(...zerosBelow));
+  }
+  const [vpLo, vpHi] = [effLo, eff[1]];
+  const [vLo, vHi] = volRange;
+  const remap = (x) => vLo + (x - vpLo) / Math.max(vpHi - vpLo, 1e-9) * (vHi - vLo);
+  const colorTF = cpts.map((p) => [remap(p.x), p.color[0], p.color[1], p.color[2]]);
+  const opacityTF = comp.scalarOpacity.points.map((p) => [remap(p.x), p.y ?? 0]);
+  colorTF.sort((a, b) => a[0] - b[0]);
+  opacityTF.sort((a, b) => a[0] - b[0]);
+  const L = comp.lighting ?? { ambient: 0.3, diffuse: 0.6, specular: 0.5, specularPower: 40 };
+  const shade = comp.shade !== false ? [L.ambient, L.diffuse, L.specular, L.specularPower] : [1, 0, 0, 1];
+  const clim = [vLo, vHi];
+  return { lut: lutFromTransferFunctions(colorTF, opacityTF, clim), clim, shade };
+}
+
 // examples/colorize/colorize-scene.ts
 var GROUP_DEFAULT_OPACITY = {
   Organs: 0.9,
@@ -3119,31 +3160,57 @@ var GROUP_DEFAULT_OPACITY = {
   Muscle: 0.05
 };
 var OPACITY_UNIT_MM = 10;
-function presetLUT(name) {
+function presetLUT(name, clim = [-1e3, 1600]) {
   const p = CT_PRESETS[name] ?? CT_PRESETS["CT-Soft-Tissue"];
-  const clim = [-1e3, 1600];
-  return { lut: lutFromTransferFunctions(p.color, p.opacity, clim), clim, preset: p };
+  return { lut: lutFromTransferFunctions(p.color, p.opacity, clim), clim, shade: p.shade, windowLevel: p.windowLevel };
 }
-async function buildColorizeScene(gpu2, base, format, onProgress2) {
-  const manifest = await (await fetch(base + "colorize.json")).json();
+async function loadPresets(manifest2) {
+  const family = manifest2.presets?.family ?? "ct";
+  const wanted = manifest2.presets?.default;
+  if (family === "ct") {
+    const clim = manifest2.clim ?? [-1e3, 1600];
+    const names2 = (manifest2.presets?.names ?? CT_PRESET_NAMES).filter((n) => CT_PRESETS[n]);
+    const initial2 = wanted && names2.includes(wanted) ? wanted : names2.includes("CT-Soft-Tissue") ? "CT-Soft-Tissue" : names2[0];
+    return { names: names2, initial: initial2, bake: (n) => presetLUT(n, clim) };
+  }
+  const range = manifest2.range ?? manifest2.clim;
+  const windowLevel = manifest2.windowLevel ?? [range[1] - range[0], (range[0] + range[1]) / 2];
+  const want = manifest2.presets?.names ?? Object.keys(VP_PRESETS);
+  const baked = /* @__PURE__ */ new Map();
+  await Promise.all(want.map(async (n) => {
+    try {
+      baked.set(n, { ...lutFromVP(await fetchVP(n), range), windowLevel });
+    } catch (e) {
+      console.warn(`[colorize] preset ${n} unavailable:`, e);
+    }
+  }));
+  const names = want.filter((n) => baked.has(n));
+  if (!names.length) throw new Error("no volume-rendering presets could be loaded");
+  const initial = wanted && baked.has(wanted) ? wanted : names[0];
+  return { names, initial, bake: (n) => baked.get(n) ?? baked.get(names[0]) };
+}
+async function buildColorizeScene(gpu2, base, format, onProgress2, given) {
+  const manifest2 = given ?? await (await fetch(base + "colorize.json")).json();
   const blobBase = base + "blobs/";
-  const ctTotal = manifest.ct.bytes ?? 0, labTotal = manifest.labels.bytes ?? 0;
+  const presetsP = loadPresets(manifest2);
+  const ctTotal = manifest2.ct.bytes ?? 0, labTotal = manifest2.labels.bytes ?? 0;
   let labGot = 0;
-  const labZ = await fetchZarrVolume(blobBase, manifest.labels, (n) => {
+  const labZ = await fetchZarrVolume(blobBase, manifest2.labels, (n) => {
     labGot += n;
     onProgress2?.({ bytes: labGot, total: labTotal, what: "labels" });
   });
   onProgress2?.({ bytes: Math.max(labGot, labTotal), total: labTotal, what: "labels", done: true });
-  const [nz, ny, nx] = manifest.ct.shape;
+  const [nz, ny, nx] = manifest2.ct.shape;
   const dims = [nx, ny, nz];
-  let preset = "CT-Soft-Tissue";
-  const { lut, clim, preset: p0 } = presetLUT(preset);
+  const presets = await presetsP;
+  let preset = presets.initial;
+  const p0 = presets.bake(preset);
   const field = new ColorizeField(
     gpu2.device,
     null,
     labZ.data,
     dims,
-    lut,
+    p0.lut,
     // Until the CT lands: no context (there are no scalars yet) and no brightness modulation,
     // which renders the labels as flat coloured surfaces. Both are turned up in ctReady below.
     //
@@ -3151,15 +3218,15 @@ async function buildColorizeScene(gpu2, base, format, onProgress2) {
     // all) are fully opaque from -160 HU up, so at contextOpacity 1 the skin becomes a solid shell
     // that hides every coloured organ behind it — the demo looks broken.
     {
-      clim,
-      ijkToRAS: manifest.ijkToRAS,
+      clim: p0.clim,
+      ijkToRAS: manifest2.ijkToRAS,
       shade: p0.shade,
       contextOpacity: 0,
       ctModulation: 0,
-      opacityUnitDistance: OPACITY_UNIT_MM
+      opacityUnitDistance: manifest2.opacityUnitMm ?? OPACITY_UNIT_MM
     }
   );
-  const segments = manifest.segments.map((s) => ({
+  const segments = manifest2.segments.map((s) => ({
     num: s.num,
     name: s.name,
     color: [s.color[0] / 255, s.color[1] / 255, s.color[2] / 255]
@@ -3170,13 +3237,14 @@ async function buildColorizeScene(gpu2, base, format, onProgress2) {
     onCtArrived = res;
   });
   let ctGot = 0;
-  const ctFetch = fetchZarrVolume(blobBase, manifest.ct, (n) => {
+  const ctFetch = fetchZarrVolume(blobBase, manifest2.ct, (n) => {
     ctGot += n;
     onProgress2?.({ bytes: ctGot, total: ctTotal, what: "ct" });
   }).then((ctZ) => {
     field.setCT(ctZ.data);
     field.setCtModulation(0.55);
-    field.setContextOpacity(0.12);
+    field.setContextOpacity(manifest2.contextOpacity ?? 0.12);
+    scene.syncUniforms();
     onProgress2?.({ bytes: Math.max(ctGot, ctTotal), total: ctTotal, what: "ct", done: true });
     onCtArrived?.();
   });
@@ -3196,13 +3264,13 @@ async function buildColorizeScene(gpu2, base, format, onProgress2) {
     slice.setVolume(field.patientToTexture(), lo, hi);
     slice.setTextures(field.volumeTexture());
     slice.setLabelOverlay(field.labelTexture(), field.paletteTexture());
-    const wl = (CT_PRESETS[preset] ?? CT_PRESETS["CT-Soft-Tissue"]).windowLevel;
+    const wl = presets.bake(preset).windowLevel;
     slice.setWindowLevel(wl[0], wl[1]);
     slice.setOverlayOpacity(0.45);
   };
-  const groups = manifest.groups.filter((g) => g.segments.length);
+  const groups = manifest2.groups.filter((g) => g.segments.length);
   const gop = new Map(
-    groups.map((g) => [g.name, GROUP_DEFAULT_OPACITY[g.name] ?? 1])
+    groups.map((g) => [g.name, g.opacity ?? (manifest2.title ? 1 : GROUP_DEFAULT_OPACITY[g.name] ?? 1)])
   );
   for (const g of groups) {
     const o = gop.get(g.name);
@@ -3214,9 +3282,10 @@ async function buildColorizeScene(gpu2, base, format, onProgress2) {
     scene,
     slice,
     field,
-    manifest,
+    manifest: manifest2,
     segments,
     groups,
+    presetNames: presets.names,
     dims,
     labelValue(i, j, k) {
       if (i < 0 || j < 0 || k < 0 || i >= nx || j >= ny || k >= nz) return 0;
@@ -3227,12 +3296,12 @@ async function buildColorizeScene(gpu2, base, format, onProgress2) {
     roi,
     presetName: () => preset,
     setPreset(name) {
-      if (!CT_PRESETS[name]) return;
+      if (!presets.names.includes(name)) return;
       preset = name;
-      const r = presetLUT(name);
+      const r = presets.bake(name);
       field.setCtLUT(r.lut);
       field.setClim(r.clim[0], r.clim[1]);
-      field.setShade(r.preset.shade);
+      field.setShade(r.shade);
       scene.syncUniforms();
       applySlice();
     },
@@ -3998,7 +4067,7 @@ function mountAdaptiveLoop(opts) {
   };
 }
 function mountAdaptive3d(opts) {
-  const budget = new BudgetController({ targetMs: opts.targetMs ?? 16 });
+  const budget = new BudgetController({ targetMs: opts.targetMs ?? 16, startPx: opts.startPx });
   const DBG = typeof location !== "undefined" && new URLSearchParams(location.search).has("perf");
   let dbgN = 0, dbgMoving = 0, dbgSettled = 0, dbgLast = 0;
   const dbgTick = (kind, ms, s, k = 1) => {
@@ -4177,6 +4246,12 @@ function mountCrosshair(cfg) {
   state.onChange(redraw);
   let inFlight = false, queued = null;
   const pick3d = async (u, v) => {
+    const seg = cfg.pick3d?.(u, v);
+    if (seg) {
+      state.set(seg);
+      cfg.onJump(seg);
+      return;
+    }
     inFlight = true;
     const ras = await cfg.getScene().pick(u, v);
     inFlight = false;
@@ -4745,16 +4820,108 @@ function installChrome(opts) {
   const segHost = document.createElement("div");
   pop.appendChild(segHost);
   const segRows = [];
+  let segPreviewHook;
+  const SEG_FILTER_MIN = 7;
+  const segFilterBar = document.createElement("div");
+  segFilterBar.style.cssText = "margin-top:6px;border-top:1px solid rgba(255,255,255,.12);padding-top:7px;";
+  segFilterBar.hidden = true;
+  const segFilter = document.createElement("input");
+  segFilter.type = "search";
+  segFilter.placeholder = "Filter segments (a, b = either)";
+  segFilter.spellcheck = false;
+  segFilter.autocomplete = "off";
+  segFilter.style.cssText = "box-sizing:border-box;width:100%;padding:5px 8px;border-radius:7px;outline:none;font:500 12.5px -apple-system,system-ui,sans-serif;color:#eaf0ff;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.20);";
+  segFilter.onfocus = () => {
+    segFilter.style.borderColor = "#54c6f0";
+  };
+  segFilter.onblur = () => {
+    segFilter.style.borderColor = "rgba(255,255,255,.20)";
+  };
+  const segFilterInfo = document.createElement("div");
+  segFilterInfo.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:5px;font:500 11px -apple-system,system-ui,sans-serif;color:rgba(234,240,255,.65);";
+  const segCount = document.createElement("span");
+  const segActions = document.createElement("span");
+  segActions.style.cssText = "display:flex;gap:6px;";
+  const actionBtn = (text, title, run) => {
+    const b = document.createElement("span");
+    b.textContent = text;
+    b.title = title;
+    b.style.cssText = "cursor:pointer;border-radius:6px;padding:2px 7px;white-space:nowrap;color:#9fe9ff;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.16);";
+    b.onpointerdown = (e) => e.stopPropagation();
+    b.onclick = (e) => {
+      e.stopPropagation();
+      run();
+    };
+    return b;
+  };
+  const segFilterTerms = () => segFilter.value.toLowerCase().split(/[,|]/).map((t) => t.trim()).filter(Boolean);
+  const segMatches = (name, terms) => !terms.length || terms.some((t) => name.toLowerCase().includes(t));
+  const setSegOpacities = (entries) => {
+    const S = opts.segments;
+    if (!S || !entries.length || S.enabled && !S.enabled()) return;
+    if (S.setMany) S.setMany(entries);
+    else for (const [n, o] of entries) S.set(n, o);
+    opts.onChange?.();
+    paintSegments();
+  };
+  const showOnly = actionBtn("Show only", "Show only the matching segments; hide the rest", () => {
+    const S = opts.segments;
+    const terms = segFilterTerms();
+    setSegOpacities(segRows.map((r) => [r.num, segMatches(r.name, terms) ? S.get(r.num) > 0 ? S.get(r.num) : 1 : 0]));
+  });
+  const hideThese = actionBtn("Hide", "Hide the matching segments", () => {
+    const terms = segFilterTerms();
+    setSegOpacities(segRows.filter((r) => segMatches(r.name, terms)).map((r) => [r.num, 0]));
+  });
+  const showAll = actionBtn("Show all", "Show every segment at full opacity", () => {
+    setSegOpacities(segRows.map((r) => [r.num, 1]));
+  });
+  segActions.append(showOnly, hideThese, showAll);
+  segFilterInfo.append(segCount, segActions);
+  segFilterBar.append(segFilter, segFilterInfo);
+  segHost.appendChild(segFilterBar);
+  const segListHost = document.createElement("div");
+  segHost.appendChild(segListHost);
+  function applySegFilter() {
+    const terms = segFilterTerms();
+    let shown2 = 0;
+    for (const r of segRows) {
+      const m = segMatches(r.name, terms);
+      r.row.style.display = m ? "flex" : "none";
+      if (m) shown2++;
+    }
+    segCount.textContent = terms.length ? `${shown2} of ${segRows.length}` : `${segRows.length} segments`;
+    showOnly.hidden = hideThese.hidden = !terms.length || !shown2;
+  }
+  segFilter.oninput = applySegFilter;
+  segFilter.onkeydown = (e) => {
+    e.stopPropagation();
+    if (e.key === "Escape") {
+      e.preventDefault();
+      if (segFilter.value) {
+        segFilter.value = "";
+        applySegFilter();
+      } else segFilter.blur();
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      showOnly.click();
+    }
+  };
+  segFilter.onpointerdown = (e) => e.stopPropagation();
   function buildSegments() {
     const S = opts.segments;
     segRows.length = 0;
-    segHost.innerHTML = "";
+    segListHost.innerHTML = "";
+    segFilterBar.hidden = true;
     if (!S) return;
     const list = S.list();
     const noteText = S.note?.();
     if (!list.length && !noteText) return;
+    const filtering = list.length >= SEG_FILTER_MIN;
+    segFilterBar.hidden = !filtering;
+    if (!filtering && segFilter.value) segFilter.value = "";
     const wrap = document.createElement("div");
-    wrap.style.cssText = "margin-top:6px;border-top:1px solid rgba(255,255,255,.12);padding-top:6px;" + (list.length > 6 ? "max-height:210px;overflow-y:auto;" : "");
+    wrap.style.cssText = (filtering ? "margin-top:4px;" : "margin-top:6px;border-top:1px solid rgba(255,255,255,.12);") + "padding-top:6px;" + (filtering ? "max-height:210px;overflow-y:auto;" : "");
     for (const s of list) {
       const row = document.createElement("div");
       row.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:12px;padding:4px 2px;";
@@ -4775,15 +4942,63 @@ function installChrome(opts) {
         if (!(S.enabled && !S.enabled())) S.set(s.num, o);
       }, s.color, () => opts.onChange?.());
       wrap.appendChild(row);
-      segRows.push({ num: s.num, name: s.name, box, color: s.color, paint });
+      row.addEventListener("mouseenter", () => segPreviewHook?.(s.num, s.name));
+      segRows.push({ num: s.num, name: s.name, box, color: s.color, paint, row });
     }
+    let preview, previewName;
+    const previewCv = [];
+    if (S.thumbs) {
+      preview = document.createElement("div");
+      preview.style.cssText = "display:none;margin-top:6px;padding-top:6px;border-top:1px solid rgba(255,255,255,.12);";
+      const row = document.createElement("div");
+      row.style.cssText = "display:flex;align-items:center;gap:10px;";
+      for (const label of ["AP", "LAT"]) {
+        const wrap2 = document.createElement("div");
+        wrap2.style.cssText = "display:flex;flex-direction:column;align-items:center;gap:2px;";
+        const cvs = document.createElement("canvas");
+        cvs.width = cvs.height = 64;
+        cvs.style.cssText = "width:58px;height:58px;border-radius:6px;background:rgba(255,255,255,.05);box-shadow:inset 0 0 0 1px rgba(255,255,255,.10);";
+        const cap = document.createElement("span");
+        cap.textContent = label;
+        cap.style.cssText = "font:600 9px -apple-system,system-ui,sans-serif;color:rgba(234,246,255,.45);letter-spacing:.06em;";
+        wrap2.appendChild(cvs);
+        wrap2.appendChild(cap);
+        row.appendChild(wrap2);
+        previewCv.push(cvs);
+      }
+      previewName = document.createElement("div");
+      previewName.style.cssText = "flex:1 1 auto;min-width:0;font:600 12px -apple-system,system-ui,sans-serif;color:#eaf6ff;overflow:hidden;text-overflow:ellipsis;";
+      row.appendChild(previewName);
+      preview.appendChild(row);
+    }
+    const showPreview = (num, name) => {
+      if (!preview || !S.thumbs) return;
+      const t = num == null ? null : S.thumbs(num);
+      if (!t) {
+        preview.style.display = "none";
+        return;
+      }
+      preview.style.display = "block";
+      if (previewName) previewName.textContent = name ?? "";
+      for (const [i, buf] of [t.ap, t.lat].entries()) {
+        const g = previewCv[i].getContext("2d");
+        if (!g) continue;
+        previewCv[i].width = previewCv[i].height = t.size;
+        g.clearRect(0, 0, t.size, t.size);
+        g.putImageData(new ImageData(buf.slice(), t.size, t.size), 0, 0);
+      }
+    };
+    segPreviewHook = showPreview;
     if (noteText) {
       const n = document.createElement("div");
       n.textContent = noteText;
       n.style.cssText = "margin-top:6px;padding:5px 7px;border-radius:6px;background:rgba(255,196,84,.12);color:#ffc454;font:500 11.5px -apple-system,system-ui,sans-serif;line-height:1.35;";
       wrap.appendChild(n);
     }
-    segHost.appendChild(wrap);
+    wrap.addEventListener("mouseleave", () => segPreviewHook?.(null));
+    segListHost.appendChild(wrap);
+    if (preview) segListHost.appendChild(preview);
+    applySegFilter();
     paintSegments();
   }
   function paintSegments() {
@@ -4848,6 +5063,7 @@ function installChrome(opts) {
     pop.style.transform = "translateY(0)";
   };
   const hide = () => {
+    if (document.activeElement === segFilter) segFilter.blur();
     pop.style.opacity = "0";
     pop.style.pointerEvents = "none";
     pop.style.transform = "translateY(-6px)";
@@ -4863,15 +5079,16 @@ function installChrome(opts) {
     pinned = !pinned;
     pinned ? show() : hide();
   };
+  const typing = () => document.activeElement === segFilter;
   logo.onmouseleave = () => {
     logo.style.transform = "scale(1)";
     if (!pinned && !startOpen) setTimeout(() => {
-      if (!pop.matches(":hover") && !pinned) hide();
+      if (!pop.matches(":hover") && !pinned && !typing()) hide();
     }, 120);
   };
   pop.onmouseleave = () => {
     startOpen = false;
-    if (!pinned) hide();
+    if (!pinned && !typing()) hide();
   };
   const onDocDown = (e) => {
     const t = e.target;
@@ -4923,7 +5140,49 @@ for (const n of NAMES) {
     usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_DST
   });
 }
-var DATA_BASE = new URLSearchParams(location.search).get("data") ?? "https://js2.jetstream-cloud.org:8001/swift/v1/slicerlive/colorize/";
+var withSlash = (u) => u.endsWith("/") ? u : u + "/";
+var JS2 = "https://js2.jetstream-cloud.org:8001/swift/v1/slicerlive/colorize/";
+var html = globalThis;
+var DATA_BASE = withSlash(new URLSearchParams(location.search).get("data") || html.COLORIZE_DATA || JS2);
+var DATASETS = (html.COLORIZE_DATASETS?.length ? html.COLORIZE_DATASETS : [
+  { label: "Human chest CT \xB7 86 TotalSegmentator structures (IDC, NLST)", url: JS2 },
+  { label: "Mouse embryo E15 \xB7 50 structures, micro-CT (MorphoDepot)", url: JS2 + "mus-musculus-E15/" }
+]).map((d) => ({ label: d.label, url: withSlash(d.url) }));
+if (!DATASETS.some((d) => d.url === DATA_BASE)) DATASETS.push({ label: `custom \xB7 ${DATA_BASE}`, url: DATA_BASE });
+var gotoDataset = (url) => {
+  if (url === DATA_BASE) return;
+  const u = new URL(location.href);
+  if (url === withSlash(html.COLORIZE_DATA || JS2)) u.searchParams.delete("data");
+  else u.searchParams.set("data", url);
+  location.href = u.toString();
+};
+var manifest = await (await fetch(DATA_BASE + "colorize.json")).json();
+var nSeg = manifest.segments.length;
+var isVp = manifest.presets?.family === "vp";
+if (manifest.title) {
+  const [mz, my, mx] = manifest.ct.shape;
+  document.title = `SlicerLive \xB7 ${manifest.title}`;
+  $("title-main").textContent = manifest.title;
+  $("title-sub").textContent = manifest.subtitle ?? `${nSeg} segments`;
+  $("loadtitle").textContent = "Loading the volume\u2026";
+  $("loadsub").textContent = `${mx}\xD7${my}\xD7${mz} ${manifest.source.modality ?? "volume"} + ${nSeg}-segment label volume`;
+  $("hint").textContent = "\u2318/ctrl-click the SlicerLive badge for structures \xB7 shift+move to pick";
+  if (manifest.credits) {
+    const c = $("credits");
+    const src = c.querySelector("a:last-child");
+    c.replaceChildren(...manifest.credits.map((k) => {
+      const a = document.createElement("a");
+      a.textContent = k.label;
+      if (k.url) {
+        a.href = k.url;
+        a.target = "_blank";
+        a.rel = "noopener";
+      }
+      return a;
+    }), src);
+  }
+}
+if (isVp) $("preset-label").textContent = "VR preset";
 var barFill = $("barfill");
 var loadPct = $("loadpct");
 var loadWrap = $("loadwrap");
@@ -4946,15 +5205,17 @@ var onProgress = (p) => {
   loadPct.textContent = `${fmt(p.bytes)} / ${fmt(p.total)} MB  \xB7  ${(frac * 100).toFixed(0)}%` + (rate > 0 && !settling ? `  \xB7  ${rate.toFixed(1)} MB/s` : "") + (Number.isFinite(left) && !settling ? `  \xB7  ${left < 1 ? "<1" : left.toFixed(0)}s left` : "") + (p.done ? "  \xB7  decoding" : "");
 };
 status("loading segmentation\u2026");
-var sc = await buildColorizeScene(gpu, DATA_BASE, srgb, onProgress);
-loadTitle.textContent = "Streaming the CT\u2026";
-loadSub.textContent = "86 structures are already rendered as surfaces \u2014 the CT adds the anatomy behind them";
+var sc = await buildColorizeScene(gpu, DATA_BASE, srgb, onProgress, manifest);
+var vol = manifest.title ? "volume" : "CT";
+loadTitle.textContent = `Streaming the ${vol}\u2026`;
+loadSub.textContent = `${nSeg} structures are already rendered as surfaces \u2014 the ${vol} adds the anatomy behind them`;
 sc.ctReady.then(() => {
   loadWrap.classList.add("done");
   setTimeout(() => {
     loadWrap.style.display = "none";
   }, 600);
   status(readyMsg());
+  chrome.refresh();
   drawSlices();
   draw3d();
 });
@@ -4979,8 +5240,21 @@ var drawSlices = () => {
 };
 var camera = VtkCamera.slicerDefault();
 camera.focalPoint = [...sc.center];
-camera.position = [sc.center[0], sc.center[1] + sc.radius * 2.4, sc.center[2]];
-camera.viewUp = [0, 0, 1];
+var VIEW_DIR = {
+  anterior: [0, 1, 0],
+  posterior: [0, -1, 0],
+  left: [-1, 0, 0],
+  right: [1, 0, 0],
+  superior: [0, 0, 1],
+  inferior: [0, 0, -1]
+};
+var vdir = VIEW_DIR[manifest.view ?? "anterior"] ?? VIEW_DIR.anterior;
+camera.position = [
+  sc.center[0] + vdir[0] * sc.radius * 2.4,
+  sc.center[1] + vdir[1] * sc.radius * 2.4,
+  sc.center[2] + vdir[2] * sc.radius * 2.4
+];
+camera.viewUp = vdir[2] ? [0, 1, 0] : [0, 0, 1];
 camera.viewAngle = 30;
 var a3d = mountAdaptive3d({
   scene: () => sc.scene,
@@ -5081,7 +5355,7 @@ for (const o of SLICES) {
 }
 attachCameraControls(cv.threeD, camera, { onChange: draw3d });
 var presetSel = $("preset");
-for (const n of CT_PRESET_NAMES) {
+for (const n of sc.presetNames) {
   const o = document.createElement("option");
   o.value = n;
   o.textContent = n;
@@ -5129,9 +5403,15 @@ var groupControls = sc.groups.map((g) => ({
 var chrome = installChrome({
   anchor: cv.threeD.parentElement ?? void 0,
   selects: [{
-    label: "CT transfer function",
+    label: "Dataset",
+    section: "Dataset",
+    options: DATASETS.map((d) => ({ value: d.url, label: d.label })),
+    get: () => DATA_BASE,
+    set: gotoDataset
+  }, {
+    label: isVp ? "Volume rendering preset" : "CT transfer function",
     section: "Volume rendering",
-    options: CT_PRESET_NAMES.map((n) => ({ value: n, label: n })),
+    options: sc.presetNames.map((n) => ({ value: n, label: n })),
     get: () => sc.presetName(),
     set: (v) => applyPreset(v)
   }],
@@ -5171,15 +5451,17 @@ var chrome = installChrome({
     draw3d();
   }
 });
-applyPreset("CT-Soft-Tissue");
+applyPreset(sc.presetName());
 requestAnimationFrame(() => {
   resize();
   converge(8);
-  status(`${sc.segments.length} structures as surfaces \xB7 CT streaming\u2026`);
+  status(`${sc.segments.length} structures as surfaces \xB7 ${vol} streaming\u2026`);
 });
 function readyMsg() {
   const s = sc.manifest.source;
-  return `NLST ${s.patientID} \xB7 ${sc.dims[0]}\xD7${sc.dims[1]}\xD7${sc.dims[2]} \xB7 ${sc.segments.length} TotalSegmentator structures in ${sc.groups.length} groups`;
+  const what = sc.manifest.title ?? `NLST ${s.patientID}`;
+  const kind = sc.manifest.title ? "segments" : "TotalSegmentator structures";
+  return `${what} \xB7 ${sc.dims[0]}\xD7${sc.dims[1]}\xD7${sc.dims[2]} \xB7 ${sc.segments.length} ${kind} in ${sc.groups.length} groups`;
 }
 globalThis.colorize = {
   state: () => ({
@@ -5203,6 +5485,8 @@ globalThis.colorize = {
     sizes: Object.fromEntries(NAMES.map((n) => [n, [cv[n].width, cv[n].height]]))
   }),
   setPreset: applyPreset,
+  datasets: () => DATASETS.map((d) => d.url),
+  gotoDataset,
   setGroupOpacity: (g, o) => {
     sc.setGroupOpacity(g, o);
     draw3d();
