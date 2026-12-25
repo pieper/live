@@ -3076,7 +3076,9 @@ var TYPE_TO_CLASS = {
   scalarVolumeDisplay: "vtkMRMLScalarVolumeDisplayNode",
   volumeRenderingDisplay: "vtkMRMLGPURayCastVolumeRenderingDisplayNode",
   modelDisplay: "vtkMRMLModelDisplayNode",
-  markupDisplay: "vtkMRMLMarkupsDisplayNode"
+  markupDisplay: "vtkMRMLMarkupsDisplayNode",
+  sequence: "vtkMRMLSequenceNode",
+  sequenceBrowser: "vtkMRMLSequenceBrowserNode"
 };
 function isMrsonScene(raw) {
   const r = raw;

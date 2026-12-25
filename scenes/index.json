@@ -174,5 +174,19 @@
   "thumb": "fibers.png",
   "wip": true,
   "desc": "About 1,500 synthetic streamlines shaped like SlicerDMRI fiber bundles \u2014 a helix, a U-arc, a fan and a diagonal, 96,500 capsule segments in all \u2014 drawn as piecewise-linear tubes inside the SAME ray-march as an animated volume of three breathing glow blobs and four markup fiducials, so tubes, volume and glyphs interleave in correct depth order in one pass. A port of the SlicerWGPU \u201clava lamp\u201d field-compositing test (SceneRendering test_vtk_FieldCompositing). Where SlicerWGPU rasterizes the strands into a per-pixel A-buffer of 64 fragments, this keeps the capsules in a GPU uniform grid and intersects them exactly once per ray interval: memory scales with the fibers rather than the viewport, tubes far thinner than the ray step are never stepped over, and the same tubes appear in every render path \u2014 budget-scaled interaction frames, temporal accumulation, picking and remote streaming \u2014 with no extra pass. Drag the yellow attractor and the blobs chase it; the SlicerLive badge sets each bundle\u2019s opacity. Next step: real tractography from SlicerDMRI."
+ },
+ {
+  "name": "sl \u2014 the SlicerLive app API (two example apps)",
+  "page": "sl/examples/index.html",
+  "thumb": "sl-examples.png",
+  "wip": true,
+  "desc": "SEGRoulette and a cut-down Basic Image Review rewritten as short scripts on plain HTML against one global, sl: sl.view puts a view in any element, sl.load fills them, and handles change what is shown. The two pages share a case over the scene. The bundle these pages import (sl/dist/slicerlive.js, with sl.d.ts beside it) is the one a custom app imports. Prototype: the interface will change."
+ },
+ {
+  "name": "SlicerLive architecture explorer",
+  "page": "explorer/index.html",
+  "thumb": "explorer.png",
+  "wip": true,
+  "desc": "The architecture as extracted from the code, not drawn: every module as a block on its layer, imports as edges, an app as the lit subset it uses, a class browser, and the source beside each block. A snapshot of the repository at the time it was built."
  }
 ]

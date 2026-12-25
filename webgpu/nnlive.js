@@ -1352,7 +1352,8 @@ var SHADER = (
 struct U {
   p2t : mat4x4<f32>,     // RAS -> texture[0,1] (folds in ijkToRAS: rotation + anisotropy)
   origin : vec4<f32>,    // RAS of the plane center (for the current scrub offset)
-  uvec : vec4<f32>,      // RAS vector spanning the view width  (isotropic mm)
+  uvec : vec4<f32>,      // xyz: RAS vector spanning the view width (isotropic mm); w: segmentation
+                         //      outline width in SCREEN PIXELS (see setOutlineWidth)
   vvec : vec4<f32>,      // RAS vector spanning the view height (isotropic mm)
   params : vec4<f32>,    // win, lev, fillOpacity, outlineOpacity
   size : vec4<f32>,      // sizeX, sizeY, labelOverlayMode, bgLutMode (0 gray, 1 LUT row 0)
@@ -1362,6 +1363,9 @@ struct U {
   fgParams : vec4<f32>,  // win, lev, opacity (0 = no foreground), compositing (0 alpha,1 reverse alpha,2 add,3 subtract)
   p2tLabel : mat4x4<f32>,// RAS -> label texture[0,1]
   labelParams : vec4<f32>, // opacity (0 = no label layer), lutEntries, fgLutMode (0 gray, 1 LUT row 1), _
+  bgColor : vec4<f32>,     // rgb shown OUTSIDE the volume (the letterbox), a unused. Default black.
+  slab : vec4<f32>,        // thicknessMm, mode (0 single, 1 max, 2 mean, 3 min), steps, fgMode
+  nrm : vec4<f32>,         // plane normal in RAS (unit), for marching through the slab
 };
 @group(0) @binding(0) var<uniform> u : U;
 @group(0) @binding(1) var s_lin : sampler;
@@ -1390,44 +1394,113 @@ fn srgb2physical(c : vec3<f32>) -> vec3<f32> {
   let lo = c / 12.92; let hi = pow((c + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4));
   return select(lo, hi, c > vec3<f32>(0.04045));
 }
-/** The overlay colour at a texture coordinate, from whichever source is configured. */
-fn ov_tex(t : vec3<f32>) -> vec4<f32> {
+/** The overlay colour of ONE label layer at a texture coordinate.
+ *
+ *  size.z is the number of label layers (0 = the pre-coloured rgba overlay, which is one layer by
+ *  definition). The layers are stacked along z in a single label texture \u2014 depth = nz * layers \u2014
+ *  because DICOM SEG segments may overlap and one label per voxel cannot hold that: segments that
+ *  overlap are decoded into different layers and composited here, the way OHIF composites one
+ *  representation per layer. */
+fn ov_layer(t : vec3<f32>, layer : i32) -> vec4<f32> {
   if (u.size.z > 0.5) {
-    let d = vec3<f32>(textureDimensions(t_labels));
+    let full = vec3<f32>(textureDimensions(t_labels));
+    let nz = full.z / max(u.size.z, 1.0);                    // depth of ONE layer
+    let d = vec3<f32>(full.x, full.y, nz);
     let vi = vec3<i32>(clamp(floor(t * d), vec3<f32>(0.0), d - vec3<f32>(1.0)));
-    let lab = i32(textureLoad(t_labels, vi, 0).r);
+    let lab = i32(textureLoad(t_labels, vec3<i32>(vi.x, vi.y, vi.z + layer * i32(nz)), 0).r);
     if (lab == 0) { return vec4<f32>(0.0); }
     return textureLoad(t_palette, vec2<i32>(lab, 1), 0);
   }
+  if (layer > 0) { return vec4<f32>(0.0); }
   return textureSampleLevel(t_overlay, s_nn, t, 0.0);
 }
-fn ov_at(ras : vec3<f32>) -> vec4<f32> {   // overlay at a RAS point (0 outside the volume)
+fn ov_at(ras : vec3<f32>, layer : i32) -> vec4<f32> {   // overlay at a RAS point (0 outside the volume)
   let t = (u.p2t * vec4<f32>(ras, 1.0)).xyz;
   if (any(t < vec3<f32>(0.0)) || any(t > vec3<f32>(1.0))) { return vec4<f32>(0.0); }
-  return ov_tex(t);
+  return ov_layer(t, layer);
 }
+// Composite the background volume through a SLAB of slab.x millimetres centred on the plane.
+//
+// This is what a clinical reader's "Thickness" spinbox does, and with the thickness set to the
+// whole volume it is also a MIP \u2014 which is why the rotating MIP needs no separate renderer, just
+// an oblique basis and a full-depth slab. Slicer has no 2D slab/MIP renderer at all (the usual
+// answer is 3D volume rendering with the MIP technique), so this is new capability, not a port.
+//
+// Returns the composited scalar, and hit = false when every sample fell outside the volume.
+struct SlabSample { value : f32, hit : bool };
+fn sample_slab_tex(ras : vec3<f32>, p2t : mat4x4<f32>, fg : bool, mode : i32) -> SlabSample {
+  let steps = max(1, i32(u.slab.z));
+  var acc = 0.0;
+  var best = -3.402823e38;
+  var worst = 3.402823e38;
+  var n = 0;
+  for (var i = 0; i < steps; i = i + 1) {
+    // Centre the slab on the plane: a 10 mm slab reads 5 mm either side, so the displayed slice
+    // stays where the scrollbar says it is.
+    let f = select(f32(i) / f32(steps - 1) - 0.5, 0.0, steps == 1);
+    let p = ras + u.nrm.xyz * (f * u.slab.x);
+    let t = (p2t * vec4<f32>(p, 1.0)).xyz;
+    if (any(t < vec3<f32>(0.0)) || any(t > vec3<f32>(1.0))) { continue; }
+    var sv = 0.0;
+    if (fg) { sv = textureSampleLevel(t_fg, s_lin, t, 0.0).r; }
+    else { sv = textureSampleLevel(t_scalar, s_lin, t, 0.0).r; }
+    acc = acc + sv;
+    best = max(best, sv);
+    worst = min(worst, sv);
+    n = n + 1;
+  }
+  if (n == 0) { return SlabSample(0.0, false); }
+  if (mode == 1) { return SlabSample(best, true); }
+  if (mode == 2) { return SlabSample(acc / f32(n), true); }
+  if (mode == 3) { return SlabSample(worst, true); }
+  return SlabSample(acc / f32(n), true);
+}
+fn sample_slab(ras : vec3<f32>) -> SlabSample {
+  return sample_slab_tex(ras, u.p2t, false, i32(u.slab.y + 0.5));
+}
+
 @fragment
 fn fs_main(v : V) -> @location(0) vec4<f32> {
   let uv = v.position.xy / u.size.xy;                 // [0,1], y down
   let ras = u.origin.xyz + u.uvec.xyz * (uv.x - 0.5) + u.vvec.xyz * (0.5 - uv.y);
   let t4 = u.p2t * vec4<f32>(ras, 1.0);
   let tex = t4.xyz;
-  if (any(tex < vec3<f32>(0.0)) || any(tex > vec3<f32>(1.0))) { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
-  let val = textureSampleLevel(t_scalar, s_lin, tex, 0.0).r;
+  // Outside the volume. Not always black: standalone PET is read as inverted grey on WHITE, so a
+  // black letterbox would invert the figure/ground around the image and bury the annotations.
+  // With a slab we must ask the SLAB whether anything was hit \u2014 an oblique MIP has plenty of rays
+  // whose centre sample misses the volume while the slab still crosses it.
+  let slab = sample_slab(ras);
+  if (!slab.hit) { return vec4<f32>(srgb2physical(u.bgColor.rgb), 1.0); }
+  let val = slab.value;
   let win = max(u.params.x, 1e-6);
   let g = clamp((val - (u.params.y - win * 0.5)) / win, 0.0, 1.0);
   var col = vec3<f32>(g);
   if (u.size.w > 0.5) { col = textureLoad(t_lut, vec2<i32>(i32(g * 255.0), 0), 0).rgb; }
   // \u2500\u2500 foreground layer (Slicer's vtkImageBlend semantics per compositing mode) \u2500\u2500
   if (u.fgParams.z > 0.0) {
-    let tf = (u.p2tFg * vec4<f32>(ras, 1.0)).xyz;
-    if (all(tf >= vec3<f32>(0.0)) && all(tf <= vec3<f32>(1.0))) {
-      let fv = textureSampleLevel(t_fg, s_lin, tf, 0.0).r;
+    // The foreground is composited through the SAME slab as the background, with its own mode:
+    // a thick PET/CT slab normally wants MEAN on the CT (to suppress noise) and MAX on the PET
+    // (so a small avid node inside the slab is not averaged away). Thickening only the CT would
+    // misrepresent where the uptake is.
+    let fs = sample_slab_tex(ras, u.p2tFg, true, i32(u.slab.w + 0.5));
+    if (fs.hit) {
+      let fv = fs.value;
       let fwin = max(u.fgParams.x, 1e-6);
       let fg = clamp((fv - (u.fgParams.y - fwin * 0.5)) / fwin, 0.0, 1.0);
       var fcol = vec3<f32>(fg);
-      if (u.labelParams.z > 0.5) { fcol = textureLoad(t_lut, vec2<i32>(i32(fg * 255.0), 1), 0).rgb; }
-      let a = u.fgParams.z;
+      // The foreground LUT's ALPHA is a per-value opacity ramp multiplied into the layer opacity.
+      // PET/CT fusion needs it: a hot-metal ramp is black at low uptake, so a constant alpha
+      // washes the CT toward black everywhere the PET is cold. A ramp that is transparent at low
+      // SUV and opaque at high SUV is the convention every clinical viewer uses (OHIF expresses
+      // the same thing as colormap opacity control points). Every existing colour table has
+      // alpha 255 throughout, so this is a no-op for them.
+      var fa = 1.0;
+      if (u.labelParams.z > 0.5) {
+        let ftex = textureLoad(t_lut, vec2<i32>(i32(fg * 255.0), 1), 0);
+        fcol = ftex.rgb;
+        fa = ftex.a;
+      }
+      let a = u.fgParams.z * fa;
       let mode = i32(u.fgParams.w + 0.5);
       if (mode == 0) { col = mix(col, fcol, a); }                       // alpha: fg over bg
       else if (mode == 1) { col = mix(fcol, col, a); }                  // reverse alpha: bg over fg
@@ -1447,23 +1520,56 @@ fn fs_main(v : V) -> @location(0) vec4<f32> {
       }
     }
   }
-  let ov = ov_tex(tex);
   // Slicer-style 2D segmentation: a semi-transparent per-voxel FILL plus a brighter boundary
   // OUTLINE, with independent opacities (params.z = fill, params.w = outline). The outline is
   // screen-space (constant pixel width under zoom), drawn in the segment's own colour along its
   // inner edge \u2014 at both label\u2194label and label\u2194background boundaries.
-  let fillA = clamp(ov.a * u.params.z, 0.0, 1.0);
-  var outA = 0.0;
-  if (u.params.w > 0.0) {
-    let du = u.uvec.xyz / u.size.x * 1.5;   // ~1.5 px right, in RAS
-    let dv = u.vvec.xyz / u.size.y * 1.5;   // ~1.5 px up
-    let n0 = ov_at(ras + du); let n1 = ov_at(ras - du); let n2 = ov_at(ras + dv); let n3 = ov_at(ras - dv);
-    let e = max(max(distance(n0.rgb, ov.rgb) + abs(n0.a - ov.a), distance(n1.rgb, ov.rgb) + abs(n1.a - ov.a)),
-                max(distance(n2.rgb, ov.rgb) + abs(n2.a - ov.a), distance(n3.rgb, ov.rgb) + abs(n3.a - ov.a)));
-    let edge = clamp((e - 0.03) * 12.0, 0.0, 1.0);   // 0 in the interior, 1 at a colour/label edge
-    outA = clamp(ov.a * u.params.w * edge, 0.0, 1.0);
+  //
+  // Each label layer composites over the one below, so a voxel claimed by two segments comes out
+  // MORE OPAQUE than either alone (1-(1-a1)(1-a2)) and in the blend of their colours \u2014 which is
+  // how an overlap reads as an overlap rather than as whichever segment was decoded last. Each
+  // layer is also edge-tested on its OWN labels, so every segment keeps its own contour through
+  // the region it shares; the contours blend only where they coincide.
+  let nL = max(i32(u.size.z), 1);
+  let w = max(u.uvec.w, 1.0);
+  let du = u.uvec.xyz / u.size.x * w;     // w px right, in RAS
+  let dv = u.vvec.xyz / u.size.y * w;     // w px up
+  let dd = 0.70710678;                    // diagonals at the same distance
+  var fillC = vec3<f32>(0.0); var fillA = 0.0;   // premultiplied
+  var edgeC = vec3<f32>(0.0); var edgeA = 0.0;
+  for (var l = 0; l < nL; l = l + 1) {
+    let ov = ov_layer(tex, l);
+    if (ov.a <= 0.0) { continue; }                 // segment hidden, or no label in this layer
+    // The display alpha is folded in PER LAYER, before compositing \u2014 that is what makes an
+    // overlap more opaque: one layer gives exactly a, two give 1-(1-a)^2.
+    let fa = clamp(ov.a * u.params.z, 0.0, 1.0);
+    fillC = ov.rgb * fa + fillC * (1.0 - fa);
+    fillA = fa + fillA * (1.0 - fa);
+    if (u.params.w <= 0.0) { continue; }
+    // The contour is the band of voxels within w SCREEN pixels of a boundary, so it keeps the
+    // same visual weight at every zoom. Eight neighbours, not four: at four, a boundary running
+    // diagonally is only sampled across its corners and the line thins and breaks up as w grows.
+    // A neighbour is a DIFFERENT segment iff its overlay texel differs at all. The overlay is
+    // sampled NEAREST from a crisp per-voxel bake, so every texel is an exact palette entry and
+    // an exact comparison is the label test: two touching segments whose colours happen to be
+    // close still get a boundary, where a distance threshold used to merge them into one blob.
+    // A hidden segment (palette alpha 0) differs from a visible neighbour, so the visible one
+    // keeps its contour there; and its own voxels have ov.a = 0, so it draws nothing itself.
+    let n0 = ov_at(ras + du, l); let n1 = ov_at(ras - du, l);
+    let n2 = ov_at(ras + dv, l); let n3 = ov_at(ras - dv, l);
+    let n4 = ov_at(ras + (du + dv) * dd, l); let n5 = ov_at(ras + (du - dv) * dd, l);
+    let n6 = ov_at(ras - (du + dv) * dd, l); let n7 = ov_at(ras - (du - dv) * dd, l);
+    if (any(n0 != ov) || any(n1 != ov) || any(n2 != ov) || any(n3 != ov) ||
+        any(n4 != ov) || any(n5 != ov) || any(n6 != ov) || any(n7 != ov)) {
+      let ea = clamp(ov.a * u.params.w, 0.0, 1.0);
+      edgeC = ov.rgb * ea + edgeC * (1.0 - ea);
+      edgeA = ea + edgeA * (1.0 - ea);
+    }
   }
-  col = mix(col, ov.rgb, max(fillA, outA));
+  // Fill first, then the contours over it (the contour of a segment reads over its own fill and
+  // over anything it overlaps).
+  if (fillA > 0.0) { col = mix(col, fillC / fillA, fillA); }
+  if (edgeA > 0.0) { col = mix(col, edgeC / edgeA, edgeA); }
   return vec4<f32>(srgb2physical(col), 1.0);
 }
 `
@@ -1481,8 +1587,8 @@ var SliceRenderer = class {
   sampler;
   nnSampler;
   ubuf;
-  u = new Float32Array(80);
-  // p2t(16) origin(4) uvec(4) vvec(4) params(4) size(4) | p2tFg(16) fgParams(4) p2tLabel(16) labelParams(4)
+  u = new Float32Array(88);
+  // p2t(16) origin(4) uvec(4) vvec(4) params(4) size(4) | p2tFg(16) fgParams(4) p2tLabel(16) labelParams(4) bgColor(4)
   bind;
   // Adaptive downsample (moving frames): render the reslice into a low-res target, then bilinear-blit
   // it up to the view — the 2D analogue of SceneRenderer.renderUpscaled. Lets a slice cell degrade
@@ -1604,14 +1710,14 @@ var SliceRenderer = class {
     this.dev.queue.writeTexture({ texture: this.lutTex, origin: [0, 0] }, bg ?? gray, { bytesPerRow: 256 * 4 }, [256, 1]);
     this.dev.queue.writeTexture({ texture: this.lutTex, origin: [0, 1] }, fg ?? gray, { bytesPerRow: 256 * 4 }, [256, 1]);
     this.u[35] = bg ? 1 : 0;
-    this.u[58] = fg ? 1 : 0;
+    this.u[74] = fg ? 1 : 0;
     if (this.scalarTex) this.rebind();
   }
   /** Label layer: a label volume (integer values in a float texture) coloured through a colour table
    *  (rgba8 entries, index = label value), blended at `opacity`. Pass null to remove. */
   setLabelLayer(tex, p2t, table, opacity) {
     this.labelVolTex = tex ?? void 0;
-    if (p2t) this.u.set(p2t, 60);
+    if (p2t) this.u.set(p2t, 56);
     const n = table ? table.length / 4 : 0;
     if (table && n > 0) {
       if (!this.labelLutTex || this.labelLutTex.width !== n) {
@@ -1620,8 +1726,8 @@ var SliceRenderer = class {
       }
       this.dev.queue.writeTexture({ texture: this.labelLutTex }, table, { bytesPerRow: n * 4 }, [n, 1]);
     }
-    this.u[76] = tex && table ? opacity : 0;
-    this.u[77] = n;
+    this.u[72] = tex && table ? opacity : 0;
+    this.u[73] = n;
     if (this.scalarTex) this.rebind();
   }
   emptyOverlay;
@@ -1645,6 +1751,15 @@ var SliceRenderer = class {
     const n = this.basisOf(orient).nDir;
     const { lo, hi } = this.extentAlong(n);
     return Math.max(0, Math.min(1, (dot3(ras, n) - lo) / Math.max(hi - lo, 1e-6)));
+  }
+  /** Slide a RAS point along the plane's current normal, only if needed, so that its scrub position
+   *  lies inside the volume — the mm-space form of setPlane's 0..1 clamp, for a caller stepping a
+   *  focus point through the slices of an anatomical OR oblique basis. In-plane coordinates are kept. */
+  clampAlongNormal(orient, ras) {
+    const n = this.basisOf(orient).nDir;
+    const { lo, hi } = this.extentAlong(n);
+    const have = dot3(ras, n), want = Math.max(lo, Math.min(hi, have));
+    return [ras[0] + n[0] * (want - have), ras[1] + n[1] * (want - have), ras[2] + n[2] * (want - have)];
   }
   basisOf(orient) {
     return this.basisOverride[orient] ?? BASES[orient];
@@ -1685,10 +1800,10 @@ var SliceRenderer = class {
   /** Colour the overlay from a u8 label volume + the 256x2 palette (row 1 = colour/opacity),
    *  instead of a pre-coloured rgba volume. Same geometry requirement as setTextures. Pass
    *  nulls to go back to the rgba overlay. */
-  setLabelOverlay(labels, palette) {
+  setLabelOverlay(labels, palette, layers = 1) {
     this.labels = labels ?? void 0;
     this.palette = palette ?? void 0;
-    this.u[34] = labels && palette ? 1 : 0;
+    this.u[34] = labels && palette ? Math.max(1, layers) : 0;
     if (this.scalarTex) this.rebind();
   }
   rebind() {
@@ -1720,6 +1835,34 @@ var SliceRenderer = class {
     this.u[28] = win;
     this.u[29] = lev;
   }
+  /** Colour shown outside the volume (the isotropic-mm letterbox). Default black. Set it to white
+   *  for a standalone PET panel, which is read as inverted grey on white. */
+  setBackground(r, g, b) {
+    this.u[76] = r;
+    this.u[77] = g;
+    this.u[78] = b;
+    this.u[79] = 1;
+  }
+  /** Thick-slab compositing through the background volume.
+   *
+   *  `thicknessMm` 0 (or mode "single") is an ordinary one-sample slice. `mode` follows the
+   *  conventional projections: "max" is a MIP, "mean" an average-intensity projection (the usual
+   *  choice for thin CT slabs), "min" a MinIP. `steps` defaults to roughly one sample per
+   *  half-millimetre, clamped, which is dense enough not to alias a 4 mm PET grid. */
+  setSlab(thicknessMm, mode = "mean", steps, fgMode = mode) {
+    const t = Math.max(0, thicknessMm);
+    const code = (x) => t <= 0 || x === "single" ? 0 : x === "max" ? 1 : x === "mean" ? 2 : 3;
+    const m = code(mode);
+    const n = m === 0 ? 1 : Math.max(2, Math.min(512, steps ?? Math.ceil(t * 2) + 1));
+    this.u[80] = t;
+    this.u[81] = m;
+    this.u[82] = n;
+    this.u[83] = code(fgMode);
+  }
+  /** Current slab thickness in mm (0 = single slice). */
+  slabThicknessMm() {
+    return this.u[81] > 0 ? this.u[80] : 0;
+  }
   /** Overlay FILL opacity (per-voxel coloured regions). 0 hides the fill. */
   setOverlayOpacity(o) {
     this.u[30] = o;
@@ -1732,6 +1875,12 @@ var SliceRenderer = class {
   setOverlayOutline(on) {
     this.u[31] = on ? 1 : 0;
   }
+  /** Overlay outline width, in SCREEN pixels (constant under zoom). Rides in uvec.w, which the
+   *  per-frame uniform update writes alongside the view vectors. */
+  setOutlineWidth(px) {
+    this.outlineWidth = Math.max(1, px);
+  }
+  outlineWidth = 2;
   /** Physical size (mm) of the square view for the current plane (isotropic, letterboxed).
    *  Matches Slicer's FitSliceToBackground: the field of view is exactly the volume's
    *  extent along the limiting in-plane axis — NO extra margin. (Verified against
@@ -1809,6 +1958,17 @@ var SliceRenderer = class {
   /** Reset pan/zoom for an orientation to the fitted view. */
   resetView(orient) {
     this.viewState[orient] = { panU: 0, panV: 0, zoom: 1 };
+  }
+  /** Centre the in-plane view on `centerRAS` WITHOUT touching zoom — move the view, don't refit it.
+   *  setMirrorFrame sets both because it mirrors a slice node's centre AND field of view; an app
+   *  that is following a target from one place to another wants only the pan. */
+  recenter(orient, centerRAS) {
+    const b = this.basisOf(orient);
+    const volC = [(this.rasLo[0] + this.rasHi[0]) / 2, (this.rasLo[1] + this.rasHi[1]) / 2, (this.rasLo[2] + this.rasHi[2]) / 2];
+    const d = [centerRAS[0] - volC[0], centerRAS[1] - volC[1], centerRAS[2] - volC[2]];
+    const vs = this.viewState[orient];
+    vs.panU = d[0] * b.uDir[0] + d[1] * b.uDir[1] + d[2] * b.uDir[2];
+    vs.panV = d[0] * b.vDir[0] + d[1] * b.vDir[1] + d[2] * b.vDir[2];
   }
   /** Snapshot per-orientation pan+zoom (e.g. to persist a view across reloads). */
   getViewState() {
@@ -1904,13 +2064,17 @@ var SliceRenderer = class {
     this.u[20] = b.uDir[0] * uS;
     this.u[21] = b.uDir[1] * uS;
     this.u[22] = b.uDir[2] * uS;
-    this.u[23] = 0;
+    this.u[23] = this.outlineWidth;
     this.u[24] = b.vDir[0] * vS;
     this.u[25] = b.vDir[1] * vS;
     this.u[26] = b.vDir[2] * vS;
     this.u[27] = 0;
     this.u[32] = w;
     this.u[33] = h;
+    this.u[84] = b.nDir[0];
+    this.u[85] = b.nDir[1];
+    this.u[86] = b.nDir[2];
+    this.u[87] = 0;
     this.dev.queue.writeBuffer(this.ubuf, 0, this.u);
     const enc = this.dev.createCommandEncoder();
     const pass = enc.beginRenderPass({ colorAttachments: [{ view, loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 1 } }] });
@@ -2108,6 +2272,21 @@ var ImageField = class {
   /** The r32float 3D scalar texture (e.g. to share with a SliceRenderer for MPR). */
   volumeTexture() {
     return this.volTex;
+  }
+  /** Overwrite `depth` z-slices of the volume starting at `z`, in place. The bind group holds a
+   *  stable view of volTex, so a render after this picks the new voxels up with no rebuild —
+   *  which is what lets a volume be allocated first and filled as its slices arrive. `data` is
+   *  one slab in the texture's own dtype (f32 unless the volume was created from a Uint8Array). */
+  updateSlab(z, data, depth = 1) {
+    const [nx, ny, nz] = this.dims;
+    if (z < 0 || z + depth > nz) return;
+    const bpe = data instanceof Uint8Array ? 1 : 4;
+    this.dev.queue.writeTexture(
+      { texture: this.volTex, origin: { x: 0, y: 0, z } },
+      data,
+      { offset: 0, bytesPerRow: nx * bpe, rowsPerImage: ny },
+      [nx, ny, depth]
+    );
   }
   /** r8unorm volumes sample /255, so clim is packed /normScale in the shader; a slice plane sharing this
    *  texture must use the same factor. 1 for f32 volumes. */
@@ -2760,7 +2939,9 @@ var TYPE_TO_CLASS = {
   scalarVolumeDisplay: "vtkMRMLScalarVolumeDisplayNode",
   volumeRenderingDisplay: "vtkMRMLGPURayCastVolumeRenderingDisplayNode",
   modelDisplay: "vtkMRMLModelDisplayNode",
-  markupDisplay: "vtkMRMLMarkupsDisplayNode"
+  markupDisplay: "vtkMRMLMarkupsDisplayNode",
+  sequence: "vtkMRMLSequenceNode",
+  sequenceBrowser: "vtkMRMLSequenceBrowserNode"
 };
 function isMrsonScene(raw) {
   const r = raw;
@@ -3377,28 +3558,40 @@ function mountAdaptive3d(opts) {
   const budget = new BudgetController({ targetMs: opts.targetMs ?? 16 });
   const DBG = typeof location !== "undefined" && new URLSearchParams(location.search).has("perf");
   let dbgN = 0, dbgMoving = 0, dbgSettled = 0, dbgLast = 0;
-  const dbgTick = (kind, ms, s) => {
+  const dbgTick = (kind, ms, s, k = 1) => {
     if (!DBG) return;
     dbgN++;
     if (kind === "mov") dbgMoving += ms;
     else dbgSettled += ms;
     const now = performance.now();
     if (now - dbgLast > 500) {
-      console.log(`[perf] mov=${dbgMoving.toFixed(0)}ms/${dbgN}f settled=${dbgSettled.toFixed(0)}ms lastScale=${s.toFixed(2)} last=${ms.toFixed(1)}ms`);
+      console.log(`[perf] mov=${dbgMoving.toFixed(0)}ms/${dbgN}f settled=${dbgSettled.toFixed(0)}ms lastScale=${s.toFixed(2)} samples=${k} last=${ms.toFixed(1)}ms`);
       dbgLast = now;
       dbgMoving = dbgSettled = dbgN = 0;
     }
   };
   const movingCap = opts.movingScaleCap ?? 1;
+  const maxMovingSamples = Math.max(1, Math.round(opts.maxMovingSamples ?? 1));
+  let sampleMs = 0;
   const renderMoving = () => {
     const sc = opts.scene();
     if (!sc) return;
     const { w: vw, h: vh } = opts.size();
     if (!vw || !vh) return;
     const s = Math.min(movingCap, budget.scale(vw, vh)), t0 = performance.now();
+    const k = maxMovingSamples > 1 && s > 0.98 && sampleMs > 0 ? Math.max(1, Math.min(maxMovingSamples, Math.floor(budget.targetMs / sampleMs))) : 1;
     if (s > 0.98) {
       opts.setCamera(sc, vw, vh);
-      sc.renderToView(opts.view(), vw, vh);
+      if (k > 1) {
+        const view = opts.view();
+        sc.renderAccum(view, vw, vh, true);
+        for (let i = 1; i < k; i++) {
+          opts.setCamera(sc, vw, vh);
+          sc.renderAccum(view, vw, vh, false);
+        }
+      } else {
+        sc.renderToView(opts.view(), vw, vh);
+      }
     } else {
       const rw = Math.max(16, Math.round(vw * s)), rh = Math.max(16, Math.round(vh * s));
       opts.setCamera(sc, rw, rh);
@@ -3406,8 +3599,9 @@ function mountAdaptive3d(opts) {
     }
     opts.gpu.device.queue.onSubmittedWorkDone().then(() => {
       const ms = performance.now() - t0;
-      budget.update(ms);
-      dbgTick("mov", ms, s);
+      sampleMs = ms / k;
+      budget.update(sampleMs);
+      dbgTick("mov", ms, s, k);
     });
     opts.onFrame?.();
   };

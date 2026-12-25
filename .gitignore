@@ -1,2 +1,4 @@
 .DS_Store
 scenes/_tmp*
+webgpu/lcdecbench/nets/*.bin
+webgpu/lcdecbench/reports.jsonl

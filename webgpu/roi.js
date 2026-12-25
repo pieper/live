@@ -1448,6 +1448,21 @@ var ImageField = class {
   volumeTexture() {
     return this.volTex;
   }
+  /** Overwrite `depth` z-slices of the volume starting at `z`, in place. The bind group holds a
+   *  stable view of volTex, so a render after this picks the new voxels up with no rebuild —
+   *  which is what lets a volume be allocated first and filled as its slices arrive. `data` is
+   *  one slab in the texture's own dtype (f32 unless the volume was created from a Uint8Array). */
+  updateSlab(z, data, depth = 1) {
+    const [nx, ny, nz] = this.dims;
+    if (z < 0 || z + depth > nz) return;
+    const bpe = data instanceof Uint8Array ? 1 : 4;
+    this.dev.queue.writeTexture(
+      { texture: this.volTex, origin: { x: 0, y: 0, z } },
+      data,
+      { offset: 0, bytesPerRow: nx * bpe, rowsPerImage: ny },
+      [nx, ny, depth]
+    );
+  }
   /** r8unorm volumes sample /255, so clim is packed /normScale in the shader; a slice plane sharing this
    *  texture must use the same factor. 1 for f32 volumes. */
   normScaleOf() {
@@ -1659,7 +1674,9 @@ var TYPE_TO_CLASS = {
   scalarVolumeDisplay: "vtkMRMLScalarVolumeDisplayNode",
   volumeRenderingDisplay: "vtkMRMLGPURayCastVolumeRenderingDisplayNode",
   modelDisplay: "vtkMRMLModelDisplayNode",
-  markupDisplay: "vtkMRMLMarkupsDisplayNode"
+  markupDisplay: "vtkMRMLMarkupsDisplayNode",
+  sequence: "vtkMRMLSequenceNode",
+  sequenceBrowser: "vtkMRMLSequenceBrowserNode"
 };
 function isMrsonScene(raw) {
   const r = raw;
@@ -2830,28 +2847,40 @@ function mountAdaptive3d(opts) {
   const budget = new BudgetController({ targetMs: opts.targetMs ?? 16 });
   const DBG = typeof location !== "undefined" && new URLSearchParams(location.search).has("perf");
   let dbgN = 0, dbgMoving = 0, dbgSettled = 0, dbgLast = 0;
-  const dbgTick = (kind, ms, s) => {
+  const dbgTick = (kind, ms, s, k = 1) => {
     if (!DBG) return;
     dbgN++;
     if (kind === "mov") dbgMoving += ms;
     else dbgSettled += ms;
     const now = performance.now();
     if (now - dbgLast > 500) {
-      console.log(`[perf] mov=${dbgMoving.toFixed(0)}ms/${dbgN}f settled=${dbgSettled.toFixed(0)}ms lastScale=${s.toFixed(2)} last=${ms.toFixed(1)}ms`);
+      console.log(`[perf] mov=${dbgMoving.toFixed(0)}ms/${dbgN}f settled=${dbgSettled.toFixed(0)}ms lastScale=${s.toFixed(2)} samples=${k} last=${ms.toFixed(1)}ms`);
       dbgLast = now;
       dbgMoving = dbgSettled = dbgN = 0;
     }
   };
   const movingCap = opts.movingScaleCap ?? 1;
+  const maxMovingSamples = Math.max(1, Math.round(opts.maxMovingSamples ?? 1));
+  let sampleMs = 0;
   const renderMoving = () => {
     const sc = opts.scene();
     if (!sc) return;
     const { w: vw, h: vh } = opts.size();
     if (!vw || !vh) return;
     const s = Math.min(movingCap, budget.scale(vw, vh)), t0 = performance.now();
+    const k = maxMovingSamples > 1 && s > 0.98 && sampleMs > 0 ? Math.max(1, Math.min(maxMovingSamples, Math.floor(budget.targetMs / sampleMs))) : 1;
     if (s > 0.98) {
       opts.setCamera(sc, vw, vh);
-      sc.renderToView(opts.view(), vw, vh);
+      if (k > 1) {
+        const view = opts.view();
+        sc.renderAccum(view, vw, vh, true);
+        for (let i = 1; i < k; i++) {
+          opts.setCamera(sc, vw, vh);
+          sc.renderAccum(view, vw, vh, false);
+        }
+      } else {
+        sc.renderToView(opts.view(), vw, vh);
+      }
     } else {
       const rw = Math.max(16, Math.round(vw * s)), rh = Math.max(16, Math.round(vh * s));
       opts.setCamera(sc, rw, rh);
@@ -2859,8 +2888,9 @@ function mountAdaptive3d(opts) {
     }
     opts.gpu.device.queue.onSubmittedWorkDone().then(() => {
       const ms = performance.now() - t0;
-      budget.update(ms);
-      dbgTick("mov", ms, s);
+      sampleMs = ms / k;
+      budget.update(sampleMs);
+      dbgTick("mov", ms, s, k);
     });
     opts.onFrame?.();
   };
